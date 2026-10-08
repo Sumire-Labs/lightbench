@@ -96,11 +96,17 @@ public final class BenchmarkCompare {
                     if (!isJson(normalized)) {
                         throw new IllegalArgumentException("result file must end in .json: " + normalized);
                     }
+                    if (isGenerationAudit(normalized)) {
+                        throw new IllegalArgumentException(
+                                "generation audit sidecar is not a main result; pass its paired gen result JSON: "
+                                        + normalized);
+                    }
                     files.add(normalized);
                 } else if (Files.isDirectory(normalized)) {
                     try (Stream<Path> paths = Files.walk(normalized)) {
                         paths.filter(Files::isRegularFile)
                                 .filter(BenchmarkCompare::isJson)
+                                .filter(path -> !isGenerationAudit(path) && !isObserverReport(path))
                                 .map(path -> path.toAbsolutePath().normalize())
                                 .forEach(files::add);
                     }
@@ -146,6 +152,14 @@ public final class BenchmarkCompare {
         return path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".json");
     }
 
+    private static boolean isGenerationAudit(final Path path) {
+        return path.getFileName().toString().toLowerCase(Locale.ROOT).contains("-gen-audit-");
+    }
+
+    private static boolean isObserverReport(final Path path) {
+        return "observer.json".equalsIgnoreCase(path.getFileName().toString());
+    }
+
     private static Path createUniqueComparisonDirectory(final Path outputRoot) throws IOException {
         final Path normalizedRoot = outputRoot.toAbsolutePath().normalize();
         Files.createDirectories(normalizedRoot);
@@ -167,7 +181,9 @@ public final class BenchmarkCompare {
                 + "Usage:\n"
                 + "  BenchmarkCompare --results <file-or-directory> [--results <path> ...]\n"
                 + "                   [--output <directory>] [--ignore-mods <id,id,...>]\n\n"
-                + "Directories are searched recursively for .json files. A --results value may also contain\n"
+                + "Directories are searched recursively for main .json result files; paired *-gen-audit-* sidecars and\n"
+                + "observer.json helper reports are skipped. Audited generation sidecars are validated automatically.\n"
+                + "A --results value may also contain\n"
                 + "multiple paths separated by the platform path separator ('"
                 + File.pathSeparator
                 + "' on this system). The default output root is build/lightbench-comparisons.\n\n"

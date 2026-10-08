@@ -8,6 +8,8 @@ final class BenchmarkPhaseResult {
     final int batchLimit;
     final long provideNanos;
     final long barrierNanos;
+    final long finalizationNanos;
+    final int finalizationChunkCount;
     final long totalNanos;
     final long workerCpuNanos;
     final BatchSamples batches;
@@ -23,11 +25,64 @@ final class BenchmarkPhaseResult {
             final long workerCpuNanos,
             final BatchSamples batches,
             final RegionSamples regions) {
+        this(
+                name,
+                chunkCount,
+                batchLimit,
+                provideNanos,
+                barrierNanos,
+                0L,
+                0,
+                totalNanos,
+                workerCpuNanos,
+                batches,
+                regions);
+    }
+
+    BenchmarkPhaseResult(
+            final String name,
+            final int chunkCount,
+            final int batchLimit,
+            final long provideNanos,
+            final long barrierNanos,
+            final long finalizationNanos,
+            final long totalNanos,
+            final long workerCpuNanos,
+            final BatchSamples batches,
+            final RegionSamples regions) {
+        this(
+                name,
+                chunkCount,
+                batchLimit,
+                provideNanos,
+                barrierNanos,
+                finalizationNanos,
+                0,
+                totalNanos,
+                workerCpuNanos,
+                batches,
+                regions);
+    }
+
+    BenchmarkPhaseResult(
+            final String name,
+            final int chunkCount,
+            final int batchLimit,
+            final long provideNanos,
+            final long barrierNanos,
+            final long finalizationNanos,
+            final int finalizationChunkCount,
+            final long totalNanos,
+            final long workerCpuNanos,
+            final BatchSamples batches,
+            final RegionSamples regions) {
         this.name = name;
         this.chunkCount = chunkCount;
         this.batchLimit = batchLimit;
         this.provideNanos = provideNanos;
         this.barrierNanos = barrierNanos;
+        this.finalizationNanos = finalizationNanos;
+        this.finalizationChunkCount = finalizationChunkCount;
         this.totalNanos = totalNanos;
         this.workerCpuNanos = workerCpuNanos;
         this.batches = batches;
@@ -92,14 +147,38 @@ final class BenchmarkPhaseResult {
         final int[] chunkCounts;
         final int[] batchCounts;
         final long[] wallNanos;
+        final long[] finalizationNanos;
+        final int[] finalizationChunkCounts;
 
         RegionSamples(final int[] chunkCounts, final int[] batchCounts, final long[] wallNanos) {
-            if (chunkCounts.length != wallNanos.length || batchCounts.length != wallNanos.length) {
+            this(chunkCounts, batchCounts, wallNanos, new long[wallNanos.length], new int[wallNanos.length]);
+        }
+
+        RegionSamples(
+                final int[] chunkCounts,
+                final int[] batchCounts,
+                final long[] wallNanos,
+                final long[] finalizationNanos) {
+            this(chunkCounts, batchCounts, wallNanos, finalizationNanos, new int[wallNanos.length]);
+        }
+
+        RegionSamples(
+                final int[] chunkCounts,
+                final int[] batchCounts,
+                final long[] wallNanos,
+                final long[] finalizationNanos,
+                final int[] finalizationChunkCounts) {
+            if (chunkCounts.length != wallNanos.length
+                    || batchCounts.length != wallNanos.length
+                    || finalizationNanos.length != wallNanos.length
+                    || finalizationChunkCounts.length != wallNanos.length) {
                 throw new IllegalArgumentException("region sample arrays must have equal lengths");
             }
             this.chunkCounts = chunkCounts;
             this.batchCounts = batchCounts;
             this.wallNanos = wallNanos;
+            this.finalizationNanos = finalizationNanos;
+            this.finalizationChunkCounts = finalizationChunkCounts;
         }
 
         int size() {

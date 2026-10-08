@@ -49,6 +49,13 @@ class LightProbeEngineReadinessTest {
         assertFalse(GenerationAudit.readinessPassed(25, 24, 25, 49, 49, 49));
     }
 
+    @Test
+    void generationFinalizationNeverCallsCheckLightOnUnpopulatedOrUnboundedChunks() {
+        assertFalse(GenerationAudit.mayFinalizeChunk(false, true));
+        assertFalse(GenerationAudit.mayFinalizeChunk(true, false));
+        assertTrue(GenerationAudit.mayFinalizeChunk(true, true));
+    }
+
     private static final class FakeWorld implements ILightingEngineProvider {
         private final FakeEngine engine = new FakeEngine();
 

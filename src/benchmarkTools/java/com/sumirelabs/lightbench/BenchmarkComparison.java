@@ -11,6 +11,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,6 +31,9 @@ final class BenchmarkComparison {
 
     private static final int SUPPORTED_SCHEMA_VERSION = 1;
     private static final int MAX_RENDERED_MISMATCH_VALUE = 240;
+    private static final DateTimeFormatter AUDIT_FILE_TIME =
+            DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS'Z'", Locale.ROOT).withZone(ZoneOffset.UTC);
+    private static final String AUDITED_GEN_PROTOCOL = "halo2-score-core-v3";
     private static final Set<String> KNOWN_ENGINE_MOD_IDS =
             Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList("pulsar", "alfheim", "starlight")));
     private static final Set<String> BUILTIN_RUNTIME_MOD_IDS =
@@ -85,6 +90,7 @@ final class BenchmarkComparison {
         }
 
         final List<String> mismatches = compatibilityMismatches(runs, ignoredModIds);
+        compareGenerationHashes(runs, mismatches);
         if (!mismatches.isEmpty()) {
             throw new IncompatibleResultsException(mismatches);
         }
@@ -189,6 +195,15 @@ final class BenchmarkComparison {
 
         final JsonObject plan = requiredObject(root, "/benchmark/plan", normalized);
         validatePlan(plan, mode, normalized);
+        final Map<String, String> generationHashes;
+        if ("gen".equals(mode) && AUDITED_GEN_PROTOCOL.equals(optionalString(plan, "generation_protocol"))) {
+            generationHashes = validateGenerationAudit(normalized, root, engine, startedAtUtc, dimensionId, seed);
+            // The flag is engine-specific, but its exact value was checked against the
+            // active engine and paired audit above. All remaining plan fields stay strict.
+            plan.remove("engine_light_readiness_flag");
+        } else {
+            generationHashes = Collections.emptyMap();
+        }
         final Phase test = phases.get(mode + " test");
         if (test == null) {
             throw invalid(normalized, "/benchmark/phases", "missing phase named " + mode + " test");
@@ -211,7 +226,15 @@ final class BenchmarkComparison {
         if (warmupPlanElement == null) {
             throw invalid(normalized, "/benchmark/plan/warmup", "required field is missing");
         }
-        if (!warmupPlanElement.isJsonNull()) {
+        final boolean hasWarmupPhase = !warmupPlanElement.isJsonNull()
+                && (!"gen".equals(mode)
+                        || !AUDITED_GEN_PROTOCOL.equals(optionalString(plan, "generation_protocol"))
+                        || requiredInt(
+                                        requiredObject(warmupPlanElement, "/benchmark/plan/warmup", normalized),
+                                        "/benchmark/plan/warmup/radius",
+                                        normalized)
+                                > 2);
+        if (hasWarmupPhase) {
             ++expectedPhaseCount;
             final JsonObject warmupPlan = requiredObject(warmupPlanElement, "/benchmark/plan/warmup", normalized);
             final Phase warmup = phases.get(mode + " warmup");
@@ -246,7 +269,8 @@ final class BenchmarkComparison {
                 Collections.emptyList(),
                 null,
                 null,
-                null);
+                null,
+                generationHashes);
     }
 
     private static Run readUpdateRun(
@@ -311,7 +335,8 @@ final class BenchmarkComparison {
                 phases,
                 workerCpu.value,
                 gcCollections.value,
-                gcTime.value);
+                gcTime.value,
+                Collections.emptyMap());
     }
 
     private static void validateEnvironment(final JsonObject root, final Path source) throws InvalidResultException {
@@ -393,14 +418,27 @@ final class BenchmarkComparison {
         final JsonObject test = requiredObject(plan, "/benchmark/plan/test", source);
 
         if ("gen".equals(mode)) {
-            if (!"after_each_batch".equals(completionBarrier)) {
-                throw invalid(source, "/benchmark/plan/completion_barrier", "gen results must use after_each_batch");
+            final String protocol = optionalString(plan, "generation_protocol");
+            final boolean audited = AUDITED_GEN_PROTOCOL.equals(protocol);
+            if (audited) {
+                if (!"after_each_submission_batch_plus_timed_finalization_checkpoint".equals(completionBarrier)) {
+                    throw invalid(
+                            source, "/benchmark/plan/completion_barrier", "does not match audited generation protocol");
+                }
+                validateAuditedGenerationPlan(plan, source);
+            } else if (protocol != null) {
+                throw invalid(source, "/benchmark/plan/generation_protocol", "unsupported audited generation protocol");
+            } else if (!"after_each_batch".equals(completionBarrier)) {
+                throw invalid(
+                        source, "/benchmark/plan/completion_barrier", "legacy gen results must use after_each_batch");
             }
-            if (warmup.isJsonNull()) {
+            if (warmup.isJsonNull() && !audited) {
                 throw invalid(source, "/benchmark/plan/warmup", "gen results require the built-in warmup");
             }
-            validateSquarePlan(
-                    requiredObject(warmup, "/benchmark/plan/warmup", source), "/benchmark/plan/warmup", source);
+            if (!warmup.isJsonNull()) {
+                validateSquarePlan(
+                        requiredObject(warmup, "/benchmark/plan/warmup", source), "/benchmark/plan/warmup", source);
+            }
             requiredInt(test, "/benchmark/plan/test/first_center_x", source);
             requiredInt(test, "/benchmark/plan/test/first_center_z", source);
             final int regionRadius = nonNegativeInt(test, "/benchmark/plan/test/region_radius", source);
@@ -420,8 +458,9 @@ final class BenchmarkComparison {
                         source, "/benchmark/plan/test/chunk_count", "does not equal chunks_per_region * region_count");
             }
             positiveInt(test, "/benchmark/plan/test/batch_limit", source);
-            if (!"original_lightbench_center_out_rings"
-                    .equals(requiredString(test, "/benchmark/plan/test/traversal", source))) {
+            final String expectedTraversal =
+                    audited ? "center_out_spiral_over_core_plus_support" : "original_lightbench_center_out_rings";
+            if (!expectedTraversal.equals(requiredString(test, "/benchmark/plan/test/traversal", source))) {
                 throw invalid(source, "/benchmark/plan/test/traversal", "is not the supported gen traversal");
             }
             return;
@@ -443,6 +482,462 @@ final class BenchmarkComparison {
         }
 
         throw invalid(source, "/benchmark/mode", "only gen and bulk JSON results are comparable");
+    }
+
+    private static void validateAuditedGenerationPlan(final JsonObject plan, final Path source)
+            throws InvalidResultException {
+        requireIntValue(plan, "/benchmark/plan/support_halo_chunks_per_side", 2, source);
+        requireIntValue(plan, "/benchmark/plan/validation_halo_chunks_per_side", 1, source);
+        requireStringValue(
+                plan,
+                "/benchmark/plan/finalization_checkpoint",
+                "check_light_then_on_tick_false_on_populated_core_plus_validation_halo_and_drain",
+                source);
+        if (optionalString(plan, "hash_scope") != null) {
+            requireStringValue(
+                    plan, "/benchmark/plan/hash_scope", "core_only_after_timed_finalization_checkpoint", source);
+        }
+        final int coreRadius = nonNegativeInt(plan, "/benchmark/plan/scored_core_radius", source);
+        if (coreRadius > 17) {
+            throw invalid(source, "/benchmark/plan/scored_core_radius", "exceeds the supported maximum of 17");
+        }
+        final int scoredPerRegion = positiveInt(plan, "/benchmark/plan/scored_core_chunks_per_region", source);
+        if (scoredPerRegion != squareChunkCount(coreRadius, source, "/benchmark/plan/scored_core_radius")) {
+            throw invalid(source, "/benchmark/plan/scored_core_chunks_per_region", "does not match scored core radius");
+        }
+        final int regionCount = positiveInt(plan, "/benchmark/plan/test/region_count", source);
+        if (regionCount > 36) {
+            throw invalid(source, "/benchmark/plan/test/region_count", "exceeds the supported maximum of 36");
+        }
+        final int coreTotal = Math.multiplyExact(scoredPerRegion, regionCount);
+        requireIntValue(plan, "/benchmark/plan/scored_core_chunk_count", coreTotal, source);
+        requireIntValue(plan, "/benchmark/plan/test/scored_core_radius", coreRadius, source);
+        requireIntValue(plan, "/benchmark/plan/test/scored_core_chunks_per_region", scoredPerRegion, source);
+        requireIntValue(plan, "/benchmark/plan/test/scored_core_chunk_count", coreTotal, source);
+        final int supportPerRegion =
+                squareChunkCount(coreRadius + 2, source, "/benchmark/plan/scored_core_radius") - scoredPerRegion;
+        requireIntValue(plan, "/benchmark/plan/support_halo_chunks_per_region", supportPerRegion, source);
+        requireIntValue(plan, "/benchmark/plan/test/support_halo_chunks_per_region", supportPerRegion, source);
+        requireIntValue(
+                plan, "/benchmark/plan/support_chunk_count", Math.multiplyExact(supportPerRegion, regionCount), source);
+        requireIntValue(
+                plan,
+                "/benchmark/plan/test/support_chunk_count",
+                Math.multiplyExact(supportPerRegion, regionCount),
+                source);
+        final int submittedPerRegion = squareChunkCount(coreRadius + 2, source, "/benchmark/plan/scored_core_radius");
+        requireIntValue(plan, "/benchmark/plan/submitted_chunks_per_region", submittedPerRegion, source);
+        requireIntValue(plan, "/benchmark/plan/test/submitted_chunks_per_region", submittedPerRegion, source);
+        requireIntValue(
+                plan,
+                "/benchmark/plan/submitted_chunk_count",
+                Math.multiplyExact(submittedPerRegion, regionCount),
+                source);
+        requireIntValue(
+                plan,
+                "/benchmark/plan/test/submitted_chunk_count",
+                Math.multiplyExact(submittedPerRegion, regionCount),
+                source);
+        requireIntValue(plan, "/benchmark/plan/test/region_radius", coreRadius + 2, source);
+        requireIntValue(plan, "/benchmark/plan/test/chunks_per_region", submittedPerRegion, source);
+        requireIntValue(
+                plan, "/benchmark/plan/test/chunk_count", Math.multiplyExact(submittedPerRegion, regionCount), source);
+        requireIntValue(plan, "/benchmark/plan/test/first_center_x", 10000, source);
+        requireIntValue(plan, "/benchmark/plan/test/first_center_z", 10000, source);
+        requireIntValue(plan, "/benchmark/plan/test/region_stride_x", 40, source);
+        requireIntValue(plan, "/benchmark/plan/test/region_stride_z", 40, source);
+        requireIntValue(plan, "/benchmark/plan/test/batch_limit", 5, source);
+        requiredNonEmptyString(plan, "/benchmark/plan/engine_light_readiness_flag", source);
+        final JsonElement warmupElement = required(plan, "/benchmark/plan/warmup", source);
+        if (!warmupElement.isJsonNull()) {
+            final JsonObject warmup = requiredObject(warmupElement, "/benchmark/plan/warmup", source);
+            final int radius = requiredInt(warmup, "/benchmark/plan/warmup/radius", source);
+            if (radius < 3 || radius > 52) {
+                throw invalid(
+                        source,
+                        "/benchmark/plan/warmup/radius",
+                        "audited gen warmup must be null or a core radius from 1 through 50 plus the two-chunk halo");
+            }
+            final int warmupCoreRadius = radius - 2;
+            final int warmupCoreChunks = squareChunkCount(warmupCoreRadius, source, "/benchmark/plan/warmup/radius");
+            final int warmupSubmitted = squareChunkCount(radius, source, "/benchmark/plan/warmup/radius");
+            requireIntValue(warmup, "/benchmark/plan/warmup/scored_core_radius", warmupCoreRadius, source);
+            requireIntValue(warmup, "/benchmark/plan/warmup/scored_core_chunks", warmupCoreChunks, source);
+            requireIntValue(warmup, "/benchmark/plan/warmup/support_halo_chunks_per_side", 2, source);
+            requireIntValue(
+                    warmup, "/benchmark/plan/warmup/support_halo_chunks", warmupSubmitted - warmupCoreChunks, source);
+            requireIntValue(warmup, "/benchmark/plan/warmup/submitted_chunks", warmupSubmitted, source);
+        }
+    }
+
+    private static Map<String, String> validateGenerationAudit(
+            final Path source,
+            final JsonObject main,
+            final String engine,
+            final String startedAtUtc,
+            final int dimensionId,
+            final String seed)
+            throws InvalidResultException {
+        final JsonObject benchmark = requiredObject(main, "/benchmark", source);
+        final JsonObject plan = requiredObject(benchmark, "/benchmark/plan", source);
+        final int coreRadius = requiredInt(plan, "/benchmark/plan/scored_core_radius", source);
+        final int regionCount = requiredInt(plan, "/benchmark/plan/test/region_count", source);
+        final String expectedReadiness = readinessFlag(engine);
+        requireStringValue(plan, "/benchmark/plan/engine_light_readiness_flag", expectedReadiness, source);
+
+        final String timestamp =
+                AUDIT_FILE_TIME.format(parseInstant(startedAtUtc, source, "/benchmark/started_at_utc"));
+        final String prefix = timestamp + "-gen-audit-" + engine + "-dim" + dimensionId;
+        final Path directory = source.getParent();
+        final List<Path> candidates = new ArrayList<>();
+        try (java.nio.file.DirectoryStream<Path> paths = Files.newDirectoryStream(directory, prefix + "*.json")) {
+            for (final Path path : paths) {
+                final String name = path.getFileName().toString();
+                if (name.equals(prefix + ".json")
+                        || name.matches(java.util.regex.Pattern.quote(prefix) + "-[0-9]+\\.json")) {
+                    candidates.add(path);
+                }
+            }
+        } catch (final IOException e) {
+            throw invalid(
+                    source,
+                    "/benchmark/plan/generation_protocol",
+                    "could not locate paired generation audit: " + e.getMessage());
+        }
+        if (candidates.isEmpty()) {
+            throw invalid(source, "/benchmark/plan/generation_protocol", "paired generation audit sidecar is missing");
+        }
+        if (candidates.size() != 1) {
+            throw invalid(
+                    source, "/benchmark/plan/generation_protocol", "multiple generation audit sidecars match this run");
+        }
+
+        final Path auditPath = candidates.get(0).toAbsolutePath().normalize();
+        final JsonObject audit;
+        try (Reader reader = Files.newBufferedReader(auditPath, StandardCharsets.UTF_8)) {
+            final JsonElement parsed = new JsonParser().parse(reader);
+            if (!parsed.isJsonObject()) {
+                throw invalid(auditPath, "/", "generation audit root must be an object");
+            }
+            audit = parsed.getAsJsonObject();
+        } catch (final JsonParseException | IllegalStateException e) {
+            throw invalid(auditPath, "/", "malformed generation audit JSON: " + e.getMessage());
+        } catch (final IOException e) {
+            throw invalid(auditPath, "/", "could not read paired generation audit: " + e.getMessage());
+        }
+
+        requireIntValue(audit, "/schema_version", 1, auditPath);
+        requireStringValue(audit, "/protocol", AUDITED_GEN_PROTOCOL, auditPath);
+        requireStringValue(audit, "/mode", "gen", auditPath);
+        requireStringValue(audit, "/started_at_utc", startedAtUtc, auditPath);
+        requireStringValue(audit, "/engine", engine, auditPath);
+        requireStringValue(audit, "/seed", seed, auditPath);
+        requireIntValue(audit, "/dimension_id", dimensionId, auditPath);
+        requireBooleanValue(audit, "/valid", true, auditPath);
+        requireStringValue(
+                audit,
+                "/dimension_name",
+                requiredNonEmptyString(benchmark, "/benchmark/dimension/name", source),
+                auditPath);
+
+        final JsonObject auditPlan = requiredObject(audit, "/plan", auditPath);
+        requireIntValue(auditPlan, "/plan/core_radius", coreRadius, auditPath);
+        requireIntValue(auditPlan, "/plan/measured_regions", regionCount, auditPath);
+        requireIntValue(auditPlan, "/plan/support_halo_chunks_per_side", 2, auditPath);
+        requireIntValue(auditPlan, "/plan/validation_halo_chunks_per_side", 1, auditPath);
+        requireIntValue(auditPlan, "/plan/freshness_halo_chunks_per_side", 1, auditPath);
+        requireIntValue(main, "/benchmark/preflight/halo_chunks", 1, source);
+        requireStringValue(auditPlan, "/plan/engine_light_readiness_flag", expectedReadiness, auditPath);
+        requireStringValue(
+                auditPlan,
+                "/plan/completion_barrier",
+                "after_each_submission_batch_plus_timed_finalization_checkpoint",
+                auditPath);
+        requireStringValue(
+                auditPlan,
+                "/plan/finalization_checkpoint",
+                "check_light_then_on_tick_false_on_populated_core_plus_validation_halo_and_drain",
+                auditPath);
+        requireStringValue(auditPlan, "/plan/hash_scope", "core_only_after_timed_finalization_checkpoint", auditPath);
+        requireStringValue(
+                auditPlan, "/plan/terrain_hash", "sha256_block_registry_state_ids_yzx_plus_biome_bytes_v1", auditPath);
+        requireStringValue(auditPlan, "/plan/light_hash", "sha256_block_then_sky_nibbles_yzx_v1", auditPath);
+        final JsonObject mainTest = requiredObject(plan, "/benchmark/plan/test", source);
+        final JsonElement mainWarmupElement = required(plan, "/benchmark/plan/warmup", source);
+        final JsonObject mainWarmup = mainWarmupElement.isJsonNull()
+                ? null
+                : requiredObject(mainWarmupElement, "/benchmark/plan/warmup", source);
+        final int warmupCoreRadius =
+                mainWarmup == null ? 0 : requiredInt(mainWarmup, "/benchmark/plan/warmup/radius", source) - 2;
+        if (warmupCoreRadius > 50) {
+            throw invalid(source, "/benchmark/plan/warmup/radius", "exceeds the supported maximum of 50");
+        }
+        if (mainWarmup != null) {
+            requireIntValue(mainWarmup, "/benchmark/plan/warmup/center_x", -10000, source);
+            requireIntValue(mainWarmup, "/benchmark/plan/warmup/center_z", -10000, source);
+        }
+        final int warmupRegionCount = warmupCoreRadius > 0 ? 1 : 0;
+        final int expectedSubmitted = requiredInt(plan, "/benchmark/plan/submitted_chunk_count", source);
+        final int expectedCore = requiredInt(plan, "/benchmark/plan/scored_core_chunk_count", source);
+        final int expectedSupport = requiredInt(plan, "/benchmark/plan/support_chunk_count", source);
+        requireIntValue(auditPlan, "/plan/measured_core_chunks", expectedCore, auditPath);
+        requireIntValue(auditPlan, "/plan/measured_support_chunks", expectedSupport, auditPath);
+        requireIntValue(auditPlan, "/plan/measured_submitted_chunks", expectedSubmitted, auditPath);
+        requireIntValue(
+                auditPlan,
+                "/plan/core_chunks_per_region",
+                requiredInt(plan, "/benchmark/plan/scored_core_chunks_per_region", source),
+                auditPath);
+        final int warmupCoreChunks =
+                squareChunkCount(warmupCoreRadius, auditPath, "/plan/warmup_core_radius") * warmupRegionCount;
+        final int warmupSubmittedChunks =
+                squareChunkCount(warmupCoreRadius + 2, auditPath, "/plan/warmup_core_radius") * warmupRegionCount;
+        requireIntValue(auditPlan, "/plan/warmup_core_chunks", warmupCoreChunks, auditPath);
+        requireIntValue(auditPlan, "/plan/warmup_support_chunks", warmupSubmittedChunks - warmupCoreChunks, auditPath);
+        requireIntValue(auditPlan, "/plan/warmup_submitted_chunks", warmupSubmittedChunks, auditPath);
+
+        requireIntValue(auditPlan, "/plan/warmup_core_radius", warmupCoreRadius, auditPath);
+        final JsonArray regions = requiredArray(audit, "/regions", auditPath);
+        if (regions.size() != warmupRegionCount + regionCount) {
+            throw invalid(auditPath, "/regions", "region count does not match main report warmup and test plans");
+        }
+        final Map<String, String> hashes = new LinkedHashMap<>();
+        int measuredCore = 0;
+        int measuredSupport = 0;
+        int measuredSubmitted = 0;
+        final Map<String, Integer> finalizedChunksByPhase = new LinkedHashMap<>();
+        final Map<String, Long> finalizedNanosByPhase = new LinkedHashMap<>();
+        final Map<String, Integer> regionIndexesByPhase = new LinkedHashMap<>();
+        int testRegionIndex = 0;
+        for (int index = 0; index < regions.size(); ++index) {
+            final String path = "/regions/" + index;
+            final JsonObject region = requiredObject(regions.get(index), path, auditPath);
+            final String regionPhase = requiredString(region, path + "/phase", auditPath);
+            final boolean testRegion = "gen test".equals(regionPhase);
+            if (!testRegion && !"gen warmup".equals(regionPhase)) {
+                throw invalid(auditPath, path + "/phase", "must be gen test or gen warmup");
+            }
+            if (!testRegion && mainWarmup == null) {
+                throw invalid(auditPath, path + "/phase", "warmup audit region exists but the main plan has no warmup");
+            }
+            final int radius = testRegion ? coreRadius : warmupCoreRadius;
+            final int coreCount = squareChunkCount(radius, auditPath, path + "/core_radius");
+            final int submittedCount = squareChunkCount(radius + 2, auditPath, path + "/core_radius");
+            final int supportCount = submittedCount - coreCount;
+            final int validationCount = squareChunkCount(radius + 1, auditPath, path + "/core_radius");
+            requireIntValue(region, path + "/core_radius", radius, auditPath);
+            requireIntValue(region, path + "/core_chunk_count", coreCount, auditPath);
+            requireIntValue(region, path + "/support_halo_chunks", supportCount, auditPath);
+            requireIntValue(region, path + "/submitted_chunk_count", submittedCount, auditPath);
+            requireIntValue(region, path + "/validation_halo_chunks", validationCount - coreCount, auditPath);
+            requireIntValue(region, path + "/populated_core_chunks", coreCount, auditPath);
+            requireIntValue(region, path + "/engine_ready_core_chunks", coreCount, auditPath);
+            requireIntValue(region, path + "/populated_validation_halo_chunks", validationCount, auditPath);
+            requireIntValue(region, path + "/engine_ready_validation_halo_chunks", validationCount, auditPath);
+            requireStringValue(region, path + "/engine_light_readiness_flag", expectedReadiness, auditPath);
+            requireBooleanValue(region, path + "/valid", true, auditPath);
+            final int finalizationCount = nonNegativeInt(region, path + "/finalization_chunk_count", auditPath);
+            final int checkCalls = nonNegativeInt(region, path + "/direct_check_light_calls", auditPath);
+            final int tickCalls = nonNegativeInt(region, path + "/on_tick_false_calls", auditPath);
+            if (finalizationCount != validationCount
+                    || finalizationCount != checkCalls
+                    || finalizationCount != tickCalls) {
+                throw invalid(
+                        auditPath,
+                        path,
+                        "finalization must visit every validation chunk exactly once with checkLight and onTick");
+            }
+            final long finalizationNanos = nonNegativeLong(region, path + "/finalization_nanos", auditPath);
+            final int expectedCenterX = testRegion
+                    ? requiredInt(mainTest, "/benchmark/plan/test/first_center_x", source)
+                            + requiredInt(mainTest, "/benchmark/plan/test/region_stride_x", source) * testRegionIndex
+                    : requiredInt(mainWarmup, "/benchmark/plan/warmup/center_x", source);
+            final int expectedCenterZ = testRegion
+                    ? requiredInt(mainTest, "/benchmark/plan/test/first_center_z", source)
+                            + requiredInt(mainTest, "/benchmark/plan/test/region_stride_z", source) * testRegionIndex
+                    : requiredInt(mainWarmup, "/benchmark/plan/warmup/center_z", source);
+            requireIntValue(region, path + "/center_x", expectedCenterX, auditPath);
+            requireIntValue(region, path + "/center_z", expectedCenterZ, auditPath);
+            if (testRegion) {
+                measuredCore += coreCount;
+                measuredSupport += supportCount;
+                measuredSubmitted += submittedCount;
+                collectCoreHashes(region, path, hashes, auditPath, true);
+                ++testRegionIndex;
+            } else {
+                collectCoreHashes(region, path, hashes, auditPath, false);
+            }
+            final String phaseName = testRegion ? "gen test" : "gen warmup";
+            final int phaseRegionIndex = regionIndexesByPhase.merge(phaseName, 1, Integer::sum) - 1;
+            final JsonObject mainPhase = phaseForName(main, phaseName, source);
+            final JsonArray mainRegions =
+                    requiredArray(mainPhase, "/benchmark/phases/" + phaseName + "/regions", source);
+            if (phaseRegionIndex >= mainRegions.size()) {
+                throw invalid(source, "/benchmark/phases", "main report is missing a region in " + phaseName);
+            }
+            final JsonObject mainRegion = requiredObject(
+                    mainRegions.get(phaseRegionIndex),
+                    "/benchmark/phases/" + phaseName + "/regions/" + phaseRegionIndex,
+                    source);
+            requireIntValue(
+                    mainRegion, "/benchmark/phases/regions/finalization_chunk_count", finalizationCount, source);
+            requireLongValue(mainRegion, "/benchmark/phases/regions/finalization_nanos", finalizationNanos, source);
+            finalizedChunksByPhase.merge(phaseName, finalizationCount, (left, right) -> Math.addExact(left, right));
+            finalizedNanosByPhase.merge(phaseName, finalizationNanos, (left, right) -> Math.addExact(left, right));
+            if (requiredInt(mainRegion, "/benchmark/phases/regions/chunk_count", source) != submittedCount) {
+                throw invalid(source, "/benchmark/phases/regions/chunk_count", "does not match audit submitted count");
+            }
+            if (requiredLong(mainRegion, "/benchmark/phases/regions/wall_nanos", source) < finalizationNanos) {
+                throw invalid(source, "/benchmark/phases/regions/wall_nanos", "does not include timed finalization");
+            }
+        }
+        if (testRegionIndex != regionCount
+                || measuredCore != expectedCore
+                || measuredSupport != expectedSupport
+                || measuredSubmitted != expectedSubmitted) {
+            throw invalid(auditPath, "/regions", "measured core/support/submission counts do not match main plan");
+        }
+        final List<String> auditedPhases = warmupRegionCount == 0
+                ? Collections.singletonList("gen test")
+                : Arrays.asList("gen warmup", "gen test");
+        for (final String phaseName : auditedPhases) {
+            final JsonObject phase = phaseForName(main, phaseName, source);
+            requireIntValue(
+                    phase,
+                    "/benchmark/phases/finalization_chunk_count",
+                    finalizedChunksByPhase.getOrDefault(phaseName, 0),
+                    source);
+            requireLongValue(
+                    phase,
+                    "/benchmark/phases/finalization_nanos",
+                    finalizedNanosByPhase.getOrDefault(phaseName, 0L),
+                    source);
+            final long totalNanos = requiredLong(phase, "/benchmark/phases/total_until_lit_nanos", source);
+            if (totalNanos < finalizedNanosByPhase.getOrDefault(phaseName, 0L)) {
+                throw invalid(source, "/benchmark/phases/total_until_lit_nanos", "does not include finalization time");
+            }
+            if (requiredInt(phase, "/benchmark/phases/region_count", source)
+                    != regionIndexesByPhase.getOrDefault(phaseName, 0)) {
+                throw invalid(source, "/benchmark/phases/region_count", "does not match paired audit region count");
+            }
+        }
+        return hashes;
+    }
+
+    private static void collectCoreHashes(
+            final JsonObject region,
+            final String path,
+            final Map<String, String> hashes,
+            final Path source,
+            final boolean requireHashes)
+            throws InvalidResultException {
+        final JsonArray chunks = requiredArray(region, path + "/chunks", source);
+        final int radius = requiredInt(region, path + "/core_radius", source);
+        final int centerX = requiredInt(region, path + "/center_x", source);
+        final int centerZ = requiredInt(region, path + "/center_z", source);
+        final int submittedRadius = radius + 2;
+        final int expectedSubmitted = squareChunkCount(submittedRadius, source, path + "/core_radius");
+        if (chunks.size() != expectedSubmitted) {
+            throw invalid(source, path + "/chunks", "submitted coordinate list length does not match the halo plan");
+        }
+        int coreCount = 0;
+        final Set<String> coordinates = new LinkedHashSet<>();
+        for (int index = 0; index < chunks.size(); ++index) {
+            final String chunkPath = path + "/chunks/" + index;
+            final JsonObject chunk = requiredObject(chunks.get(index), chunkPath, source);
+            final int x = requiredInt(chunk, chunkPath + "/x", source);
+            final int z = requiredInt(chunk, chunkPath + "/z", source);
+            final String coordinateKey = x + "," + z;
+            if (!coordinates.add(coordinateKey)) {
+                throw invalid(source, chunkPath, "duplicate submitted coordinate");
+            }
+            if (Math.abs((long) x - centerX) > submittedRadius || Math.abs((long) z - centerZ) > submittedRadius) {
+                throw invalid(source, chunkPath, "submitted coordinate lies outside the declared support halo");
+            }
+            final boolean inCore = Math.abs((long) x - centerX) <= radius && Math.abs((long) z - centerZ) <= radius;
+            final String role = requiredString(chunk, chunkPath + "/role", source);
+            if (inCore != "core".equals(role) || (!inCore && !"support".equals(role))) {
+                throw invalid(source, chunkPath + "/role", "does not match the scored core/support coordinate bounds");
+            }
+            if (!inCore) {
+                continue;
+            }
+            ++coreCount;
+            requireBooleanValue(chunk, chunkPath + "/terrain_populated", true, source);
+            requireBooleanValue(chunk, chunkPath + "/engine_light_ready", true, source);
+            if (requireHashes) {
+                final String terrain = requiredString(chunk, chunkPath + "/terrain_sha256", source);
+                final String light = requiredString(chunk, chunkPath + "/light_sha256", source);
+                if (!isSha256(terrain) || !isSha256(light)) {
+                    throw invalid(source, chunkPath, "core terrain/light hashes must be lowercase SHA-256 digests");
+                }
+                final String coordinate = "gen test:" + x + "," + z;
+                if (hashes.put(coordinate, terrain + ":" + light) != null) {
+                    throw invalid(source, chunkPath, "duplicate scored core coordinate");
+                }
+            }
+        }
+        if (coreCount != requiredInt(region, path + "/core_chunk_count", source)) {
+            throw invalid(source, path + "/chunks", "core chunk entries do not match core_chunk_count");
+        }
+        if (requireHashes) {
+            requireBooleanValue(region, path + "/core_hashes_recorded", true, source);
+        } else {
+            requireBooleanValue(region, path + "/core_hashes_recorded", false, source);
+        }
+    }
+
+    private static String readinessFlag(final String engine) {
+        switch (engine) {
+            case "vanilla":
+                return "chunk_is_light_populated";
+            case "pulsar":
+                return "pulsar_chunk_light_ready";
+            case "alfheim":
+                return "alfheim_light_initialized";
+            case "starlight":
+                return "starlight_chunk_light_ready";
+            default:
+                return "unknown";
+        }
+    }
+
+    private static String optionalString(final JsonObject object, final String key) {
+        final JsonElement value = object.get(key);
+        return value != null
+                        && value.isJsonPrimitive()
+                        && value.getAsJsonPrimitive().isString()
+                ? value.getAsString()
+                : null;
+    }
+
+    private static void compareGenerationHashes(final List<Run> runs, final List<String> mismatches) {
+        Run reference = null;
+        for (final Run run : runs) {
+            if (!"gen".equals(run.mode) || run.generationHashes.isEmpty()) {
+                continue;
+            }
+            if (reference == null) {
+                reference = run;
+                continue;
+            }
+            if (!reference.generationHashes.equals(run.generationHashes)) {
+                mismatches.add(reference.label() + " vs " + run.label()
+                        + ": scored generation core terrain/light hashes differ by phase and chunk coordinate");
+            }
+        }
+    }
+
+    private static JsonObject phaseForName(final JsonObject root, final String name, final Path source)
+            throws InvalidResultException {
+        final JsonArray phases = requiredArray(root, "/benchmark/phases", source);
+        for (int index = 0; index < phases.size(); ++index) {
+            final JsonObject phase = requiredObject(phases.get(index), "/benchmark/phases/" + index, source);
+            if (name.equals(requiredString(phase, "/benchmark/phases/" + index + "/name", source))) {
+                return phase;
+            }
+        }
+        throw invalid(source, "/benchmark/phases", "missing phase " + name);
     }
 
     private static UpdatePlan validateUpdatePlan(final JsonObject plan, final Path source)
@@ -1576,6 +2071,14 @@ final class BenchmarkComparison {
         }
     }
 
+    private static void requireLongValue(
+            final JsonObject root, final String pointer, final long expected, final Path source)
+            throws InvalidResultException {
+        if (requiredLong(root, pointer, source) != expected) {
+            throw invalid(source, pointer, "must be " + expected);
+        }
+    }
+
     private static void requireBooleanValue(
             final JsonObject root, final String pointer, final boolean expected, final Path source)
             throws InvalidResultException {
@@ -2215,6 +2718,7 @@ final class BenchmarkComparison {
         private final Long updateWorkerCpuNanos;
         private final Long gcCollectionCountDelta;
         private final Long gcCollectionTimeMillisDelta;
+        private final Map<String, String> generationHashes;
 
         private Run(
                 final Path source,
@@ -2229,7 +2733,8 @@ final class BenchmarkComparison {
                 final List<UpdatePhase> updatePhases,
                 final Long updateWorkerCpuNanos,
                 final Long gcCollectionCountDelta,
-                final Long gcCollectionTimeMillisDelta) {
+                final Long gcCollectionTimeMillisDelta,
+                final Map<String, String> generationHashes) {
             this.source = source;
             this.root = root;
             this.mods = mods;
@@ -2243,6 +2748,7 @@ final class BenchmarkComparison {
             this.updateWorkerCpuNanos = updateWorkerCpuNanos;
             this.gcCollectionCountDelta = gcCollectionCountDelta;
             this.gcCollectionTimeMillisDelta = gcCollectionTimeMillisDelta;
+            this.generationHashes = Collections.unmodifiableMap(new LinkedHashMap<>(generationHashes));
         }
 
         private String label() {

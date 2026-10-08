@@ -125,6 +125,12 @@ class CommandLightbenchTest {
 
         assertEquals(GenerationAudit.PROTOCOL, json.get("generation_protocol").getAsString());
         assertEquals(
+                "after_each_submission_batch_plus_timed_finalization_checkpoint",
+                json.get("completion_barrier").getAsString());
+        assertEquals(
+                "check_light_then_on_tick_false_on_populated_core_plus_validation_halo_and_drain",
+                json.get("finalization_checkpoint").getAsString());
+        assertEquals(
                 "starlight_chunk_light_ready",
                 json.get("engine_light_readiness_flag").getAsString());
         assertEquals(2, json.get("support_halo_chunks_per_side").getAsInt());

@@ -203,6 +203,8 @@ class BenchmarkComparisonTest {
         Files.createDirectories(nested);
         write(nested.resolve("vanilla.json"), result("vanilla", 1_000_000_000L, "123", SHA_A));
         write(nested.resolve("pulsar.json"), result("pulsar", 500_000_000L, "123", SHA_A));
+        write(nested.resolve("20260805-000000-000Z-gen-audit-pulsar-dim0.json"), new JsonObject());
+        write(nested.resolve("observer.json"), new JsonObject());
         final Path outputRoot = temporary.resolve("reports");
         final ByteArrayOutputStream messages = new ByteArrayOutputStream();
 
@@ -218,6 +220,96 @@ class BenchmarkComparisonTest {
             assertTrue(Files.isRegularFile(directory.resolve("comparison.csv")));
         }
         assertTrue(messages.toString(StandardCharsets.UTF_8.name()).contains("Compatibility checks passed for 2 runs"));
+    }
+
+    @Test
+    void auditedGenerationPairsSidecarsValidatesEngineReadinessAndComparesHashes(@TempDir final Path temporary)
+            throws Exception {
+        final Path alfheim = writeAuditedGenRun(temporary, "alfheim", SHA_A, SHA_B);
+        final Path starlight = writeAuditedGenRun(temporary, "starlight", SHA_A, SHA_B);
+
+        final BenchmarkComparison.Result comparison =
+                BenchmarkComparison.compare(Arrays.asList(alfheim, starlight), Collections.emptySet());
+
+        assertEquals(2, comparison.runCount());
+    }
+
+    @Test
+    void auditedGenerationRejectsMissingOrTamperedFinalizationSidecars(@TempDir final Path temporary) throws Exception {
+        final Path missing = writeAuditedGenRun(temporary.resolve("missing"), "alfheim", SHA_A, SHA_B);
+        Files.delete(temporary.resolve("missing").resolve(auditFileName("alfheim")));
+        final Path other = writeAuditedGenRun(temporary.resolve("other"), "starlight", SHA_A, SHA_B);
+        assertThrows(
+                BenchmarkComparison.InvalidResultException.class,
+                () -> BenchmarkComparison.compare(Arrays.asList(missing, other), Collections.emptySet()));
+
+        final Path tampered = writeAuditedGenRun(temporary.resolve("tampered"), "alfheim", SHA_A, SHA_B);
+        final Path auditPath = temporary.resolve("tampered").resolve(auditFileName("alfheim"));
+        final JsonObject audit = new com.google.gson.JsonParser()
+                .parse(new String(Files.readAllBytes(auditPath), StandardCharsets.UTF_8))
+                .getAsJsonObject();
+        audit.getAsJsonArray("regions").get(0).getAsJsonObject().addProperty("on_tick_false_calls", 8);
+        write(auditPath, audit);
+        assertThrows(
+                BenchmarkComparison.InvalidResultException.class,
+                () -> BenchmarkComparison.compare(Arrays.asList(tampered, other), Collections.emptySet()));
+
+        final Path badTime = writeAuditedGenRun(temporary.resolve("bad-time"), "alfheim", SHA_A, SHA_B);
+        final Path badTimeAudit = temporary.resolve("bad-time").resolve(auditFileName("alfheim"));
+        final JsonObject timeAudit = new com.google.gson.JsonParser()
+                .parse(new String(Files.readAllBytes(badTimeAudit), StandardCharsets.UTF_8))
+                .getAsJsonObject();
+        timeAudit.getAsJsonArray("regions").get(0).getAsJsonObject().addProperty("finalization_nanos", 99);
+        write(badTimeAudit, timeAudit);
+        assertThrows(
+                BenchmarkComparison.InvalidResultException.class,
+                () -> BenchmarkComparison.compare(Arrays.asList(badTime, other), Collections.emptySet()));
+
+        final Path badFreshness = writeAuditedGenRun(temporary.resolve("bad-freshness"), "alfheim", SHA_A, SHA_B);
+        final Path freshnessAuditPath = temporary.resolve("bad-freshness").resolve(auditFileName("alfheim"));
+        final JsonObject freshnessAudit = new com.google.gson.JsonParser()
+                .parse(new String(Files.readAllBytes(freshnessAuditPath), StandardCharsets.UTF_8))
+                .getAsJsonObject();
+        freshnessAudit.getAsJsonObject("plan").addProperty("freshness_halo_chunks_per_side", 2);
+        write(freshnessAuditPath, freshnessAudit);
+        assertThrows(
+                BenchmarkComparison.InvalidResultException.class,
+                () -> BenchmarkComparison.compare(Arrays.asList(badFreshness, other), Collections.emptySet()));
+
+        final Path badWarmup = writeAuditedGenRun(temporary.resolve("bad-warmup"), "alfheim", SHA_A, SHA_B);
+        final JsonObject badWarmupMain = new com.google.gson.JsonParser()
+                .parse(new String(Files.readAllBytes(badWarmup), StandardCharsets.UTF_8))
+                .getAsJsonObject();
+        final JsonObject supportOnlyWarmup = new JsonObject();
+        supportOnlyWarmup.addProperty("center_x", -10000);
+        supportOnlyWarmup.addProperty("center_z", -10000);
+        supportOnlyWarmup.addProperty("radius", 2);
+        supportOnlyWarmup.addProperty("chunk_count", 25);
+        badWarmupMain.getAsJsonObject("benchmark").getAsJsonObject("plan").add("warmup", supportOnlyWarmup);
+        write(badWarmup, badWarmupMain);
+        assertThrows(
+                BenchmarkComparison.InvalidResultException.class,
+                () -> BenchmarkComparison.compare(Arrays.asList(badWarmup, other), Collections.emptySet()));
+    }
+
+    @Test
+    void auditedGenerationRejectsCrossEngineCoreHashMismatch(@TempDir final Path temporary) throws Exception {
+        final Path alfheim = writeAuditedGenRun(temporary, "alfheim", SHA_A, SHA_B);
+        final Path starlight = writeAuditedGenRun(temporary, "starlight", SHA_C, SHA_B);
+        final BenchmarkComparison.IncompatibleResultsException mismatch = assertThrows(
+                BenchmarkComparison.IncompatibleResultsException.class,
+                () -> BenchmarkComparison.compare(Arrays.asList(alfheim, starlight), Collections.emptySet()));
+        assertTrue(mismatch.mismatches().stream().anyMatch(message -> message.contains("terrain/light hashes differ")));
+    }
+
+    @Test
+    void auditedGenerationCannotBeMixedWithLegacyGeneration(@TempDir final Path temporary) throws Exception {
+        final Path legacy = write(temporary.resolve("legacy.json"), result("pulsar", 500_000_000L, "123", SHA_A));
+        final Path audited = writeAuditedGenRun(temporary, "starlight", SHA_A, SHA_B);
+        final BenchmarkComparison.IncompatibleResultsException mismatch = assertThrows(
+                BenchmarkComparison.IncompatibleResultsException.class,
+                () -> BenchmarkComparison.compare(Arrays.asList(legacy, audited), Collections.emptySet()));
+        assertTrue(mismatch.mismatches().stream().anyMatch(message -> message.contains("/benchmark/plan")));
     }
 
     @Test
@@ -562,6 +654,200 @@ class BenchmarkComparisonTest {
         }
         root.add("mods", mods);
         return root;
+    }
+
+    private static Path writeAuditedGenRun(
+            final Path directory, final String engine, final String terrainHash, final String lightHash)
+            throws Exception {
+        Files.createDirectories(directory);
+        final JsonObject root = result(engine, 10_000L, "123", SHA_A);
+        final JsonObject benchmark = root.getAsJsonObject("benchmark");
+        final JsonObject plan = new JsonObject();
+        plan.addProperty("coordinate_unit", "chunk");
+        plan.addProperty("completion_barrier", "after_each_submission_batch_plus_timed_finalization_checkpoint");
+        plan.addProperty("generation_protocol", "halo2-score-core-v3");
+        plan.addProperty(
+                "finalization_checkpoint",
+                "check_light_then_on_tick_false_on_populated_core_plus_validation_halo_and_drain");
+        plan.addProperty("engine_light_readiness_flag", readinessFlagForTest(engine));
+        plan.addProperty("support_halo_chunks_per_side", 2);
+        plan.addProperty("validation_halo_chunks_per_side", 1);
+        plan.addProperty("scored_core_radius", 0);
+        plan.addProperty("scored_core_chunks_per_region", 1);
+        plan.addProperty("scored_core_chunk_count", 1);
+        plan.addProperty("submitted_chunks_per_region", 25);
+        plan.addProperty("submitted_chunk_count", 25);
+        plan.addProperty("support_halo_chunks_per_region", 24);
+        plan.addProperty("support_chunk_count", 24);
+        plan.addProperty("measured_core_chunks", 1);
+        plan.addProperty("measured_support_chunks", 24);
+        plan.addProperty("measured_submitted_chunks", 25);
+        plan.addProperty("warmup_core_chunks", 0);
+        plan.addProperty("warmup_support_chunks", 0);
+        plan.addProperty("warmup_submitted_chunks", 0);
+        plan.add("warmup", com.google.gson.JsonNull.INSTANCE);
+        final JsonObject test = new JsonObject();
+        test.addProperty("first_center_x", 10000);
+        test.addProperty("first_center_z", 10000);
+        test.addProperty("region_radius", 2);
+        test.addProperty("region_count", 1);
+        test.addProperty("region_stride_x", 40);
+        test.addProperty("region_stride_z", 40);
+        test.addProperty("chunks_per_region", 25);
+        test.addProperty("chunk_count", 25);
+        test.addProperty("batch_limit", 5);
+        test.addProperty("traversal", "center_out_spiral_over_core_plus_support");
+        test.addProperty("scored_core_radius", 0);
+        test.addProperty("scored_core_chunks_per_region", 1);
+        test.addProperty("scored_core_chunk_count", 1);
+        test.addProperty("support_halo_chunks_per_region", 24);
+        test.addProperty("support_chunk_count", 24);
+        test.addProperty("submitted_chunks_per_region", 25);
+        test.addProperty("submitted_chunk_count", 25);
+        plan.add("test", test);
+        benchmark.add("plan", plan);
+        final JsonArray phases = new JsonArray();
+        phases.add(auditedPhase("gen test", 10000, engine));
+        benchmark.add("phases", phases);
+        final Path mainPath = write(directory.resolve("gen-" + engine + ".json"), root);
+        write(directory.resolve(auditFileName(engine)), auditedGenerationAudit(engine, terrainHash, lightHash));
+        return mainPath;
+    }
+
+    private static String readinessFlagForTest(final String engine) {
+        switch (engine) {
+            case "pulsar":
+                return "pulsar_chunk_light_ready";
+            case "alfheim":
+                return "alfheim_light_initialized";
+            case "starlight":
+                return "starlight_chunk_light_ready";
+            default:
+                return "chunk_is_light_populated";
+        }
+    }
+
+    private static String auditFileName(final String engine) {
+        return "20260805-000000-000Z-gen-audit-" + engine + "-dim0.json";
+    }
+
+    private static JsonObject auditedPhase(final String name, final int center, final String engine) {
+        final int[] regionIndices = {0, 0, 0, 0, 0};
+        final int[] firstIndices = {0, 5, 10, 15, 20};
+        final int[] chunkCounts = {5, 5, 5, 5, 5};
+        final int[] firstX = {center, center, center, center, center};
+        final int[] firstZ = {center, center, center, center, center};
+        final int[] lastX = {center, center, center, center, center};
+        final int[] lastZ = {center, center, center, center, center};
+        final long[] provideNanos = {2, 2, 2, 2, 2};
+        final long[] barrierNanos = {2, 2, 2, 2, 2};
+        final long[] wallNanos = {200, 200, 200, 200, 200};
+        final BenchmarkPhaseResult.BatchSamples batches = new BenchmarkPhaseResult.BatchSamples(
+                regionIndices,
+                firstIndices,
+                chunkCounts,
+                firstX,
+                firstZ,
+                lastX,
+                lastZ,
+                provideNanos,
+                barrierNanos,
+                wallNanos);
+        final BenchmarkPhaseResult.RegionSamples regions = new BenchmarkPhaseResult.RegionSamples(
+                new int[] {25}, new int[] {5}, new long[] {1_500}, new long[] {100}, new int[] {9});
+        return BenchmarkReport.phaseToJson(new BenchmarkPhaseResult(
+                name, 25, 5, 10, 10, 100, 9, 1_500, "pulsar".equals(engine) ? 10L : -1L, batches, regions));
+    }
+
+    private static JsonObject auditedGenerationAudit(
+            final String engine, final String terrainHash, final String lightHash) {
+        final JsonObject audit = new JsonObject();
+        audit.addProperty("schema_version", 1);
+        audit.addProperty("protocol", "halo2-score-core-v3");
+        audit.addProperty("mode", "gen");
+        audit.addProperty("started_at_utc", "2026-08-05T00:00:00Z");
+        audit.addProperty("engine", engine);
+        audit.addProperty("seed", "123");
+        audit.addProperty("dimension_id", 0);
+        audit.addProperty("dimension_name", "overworld");
+        final JsonObject plan = new JsonObject();
+        plan.addProperty("core_radius", 0);
+        plan.addProperty("core_chunks_per_region", 1);
+        plan.addProperty("measured_regions", 1);
+        plan.addProperty("warmup_core_radius", 0);
+        plan.addProperty("support_halo_chunks_per_side", 2);
+        plan.addProperty("validation_halo_chunks_per_side", 1);
+        plan.addProperty("freshness_halo_chunks_per_side", 1);
+        plan.addProperty("submission_traversal", "center_out_spiral_over_core_plus_support");
+        plan.addProperty("completion_barrier", "after_each_submission_batch_plus_timed_finalization_checkpoint");
+        plan.addProperty(
+                "finalization_checkpoint",
+                "check_light_then_on_tick_false_on_populated_core_plus_validation_halo_and_drain");
+        plan.addProperty("hash_scope", "core_only_after_timed_finalization_checkpoint");
+        plan.addProperty("engine_light_readiness_flag", readinessFlagForTest(engine));
+        plan.addProperty("terrain_hash", "sha256_block_registry_state_ids_yzx_plus_biome_bytes_v1");
+        plan.addProperty("light_hash", "sha256_block_then_sky_nibbles_yzx_v1");
+        plan.addProperty("measured_core_chunks", 1);
+        plan.addProperty("measured_support_chunks", 24);
+        plan.addProperty("measured_submitted_chunks", 25);
+        plan.addProperty("warmup_core_chunks", 0);
+        plan.addProperty("warmup_support_chunks", 0);
+        plan.addProperty("warmup_submitted_chunks", 0);
+        audit.add("plan", plan);
+        final JsonArray regions = new JsonArray();
+        regions.add(auditRegion("gen test", 10000, engine, terrainHash, lightHash, true));
+        audit.add("regions", regions);
+        audit.addProperty("valid", true);
+        return audit;
+    }
+
+    private static JsonObject auditRegion(
+            final String phase,
+            final int center,
+            final String engine,
+            final String terrainHash,
+            final String lightHash,
+            final boolean hashes) {
+        final JsonObject region = new JsonObject();
+        region.addProperty("phase", phase);
+        region.addProperty("center_x", center);
+        region.addProperty("center_z", center);
+        region.addProperty("core_radius", 0);
+        region.addProperty("core_chunk_count", 1);
+        region.addProperty("support_halo_chunks", 24);
+        region.addProperty("submitted_chunk_count", 25);
+        region.addProperty("finalization_nanos", 100);
+        region.addProperty("finalization_chunk_count", 9);
+        region.addProperty("direct_check_light_calls", 9);
+        region.addProperty("on_tick_false_calls", 9);
+        region.addProperty("validation_halo_chunks", 8);
+        region.addProperty("engine_light_readiness_flag", readinessFlagForTest(engine));
+        region.addProperty("populated_core_chunks", 1);
+        region.addProperty("engine_ready_core_chunks", 1);
+        region.addProperty("populated_validation_halo_chunks", 9);
+        region.addProperty("engine_ready_validation_halo_chunks", 9);
+        region.addProperty("core_hashes_recorded", hashes);
+        region.addProperty("valid", true);
+        final JsonArray chunks = new JsonArray();
+        for (int z = center - 2; z <= center + 2; ++z) {
+            for (int x = center - 2; x <= center + 2; ++x) {
+                final JsonObject chunk = new JsonObject();
+                chunk.addProperty("x", x);
+                chunk.addProperty("z", z);
+                final boolean core = x == center && z == center;
+                chunk.addProperty("role", core ? "core" : "support");
+                chunk.addProperty("terrain_populated", true);
+                chunk.addProperty("vanilla_light_populated", true);
+                chunk.addProperty("engine_light_ready", true);
+                if (core && hashes) {
+                    chunk.addProperty("terrain_sha256", terrainHash);
+                    chunk.addProperty("light_sha256", lightHash);
+                }
+                chunks.add(chunk);
+            }
+        }
+        region.add("chunks", chunks);
+        return region;
     }
 
     private static JsonObject updateResult(final String engine, final long timingBase) {

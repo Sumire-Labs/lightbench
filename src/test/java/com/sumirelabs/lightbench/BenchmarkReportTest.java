@@ -107,6 +107,40 @@ class BenchmarkReportTest {
     }
 
     @Test
+    void phaseJsonRecordsTimedFinalizationByRegionAndPhase() {
+        final BenchmarkPhaseResult phase = new BenchmarkPhaseResult(
+                "gen test",
+                9,
+                5,
+                20,
+                10,
+                30,
+                3,
+                100,
+                -1,
+                new BenchmarkPhaseResult.BatchSamples(
+                        new int[] {0},
+                        new int[] {0},
+                        new int[] {9},
+                        new int[] {0},
+                        new int[] {0},
+                        new int[] {2},
+                        new int[] {2},
+                        new long[] {20},
+                        new long[] {10},
+                        new long[] {30}),
+                new BenchmarkPhaseResult.RegionSamples(
+                        new int[] {9}, new int[] {1}, new long[] {100}, new long[] {30}, new int[] {3}));
+
+        final JsonObject json = BenchmarkReport.phaseToJson(phase);
+        assertEquals(30, json.get("finalization_nanos").getAsLong());
+        assertEquals(3, json.get("finalization_chunk_count").getAsInt());
+        final JsonObject region = json.getAsJsonArray("regions").get(0).getAsJsonObject();
+        assertEquals(30, region.get("finalization_nanos").getAsLong());
+        assertEquals(3, region.get("finalization_chunk_count").getAsInt());
+    }
+
+    @Test
     void rawSampleColumnsMustHaveMatchingLengths() {
         assertThrows(
                 IllegalArgumentException.class,

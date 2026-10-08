@@ -278,6 +278,8 @@ final class BenchmarkReport {
         json.addProperty("batch_limit", phase.batchLimit);
         json.addProperty("provide_nanos", phase.provideNanos);
         json.addProperty("barrier_nanos", phase.barrierNanos);
+        json.addProperty("finalization_nanos", phase.finalizationNanos);
+        json.addProperty("finalization_chunk_count", phase.finalizationChunkCount);
         json.addProperty("total_until_lit_nanos", phase.totalNanos);
         json.addProperty("chunks_per_second", phase.chunkCount / (phase.totalNanos * 1.0e-9));
         if (phase.workerCpuNanos >= 0) {
@@ -310,6 +312,8 @@ final class BenchmarkReport {
             item.addProperty("chunk_count", phase.regions.chunkCounts[index]);
             item.addProperty("batch_count", phase.regions.batchCounts[index]);
             item.addProperty("wall_nanos", phase.regions.wallNanos[index]);
+            item.addProperty("finalization_nanos", phase.regions.finalizationNanos[index]);
+            item.addProperty("finalization_chunk_count", phase.regions.finalizationChunkCounts[index]);
             regions.add(item);
         }
         json.add("regions", regions);

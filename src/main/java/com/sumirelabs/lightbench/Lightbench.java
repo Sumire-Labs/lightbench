@@ -12,21 +12,27 @@ import org.apache.logging.log4j.Logger;
  * (LGPL-3.0): generate deterministic fresh chunks and measure how long the
  * installed light engine takes to finish them.
  *
- * <p>The default {@code /lightbench gen} command warms up with a 101x101
- * region, then measures 36 separate 17x17 regions. It requests at most five
- * chunks per batch and waits for full light convergence after every batch.
- * This produces comparable end-to-end wall times despite the engines using
- * different execution models in 1.12.2:
+ * <p>The default {@code /lightbench gen} command warms up on a 101x101 scored
+ * core, then measures 36 separate 17x17 scored cores. It submits a fixed
+ * two-chunk support halo around each core, requests at most five chunks per
+ * batch, drains after every batch, and performs a timed finalization checkpoint
+ * over each terrain-populated core plus its immediate halo. This produces
+ * comparable end-to-end wall times despite the engines using different
+ * execution models in 1.12.2:
  *
  * <ul>
  *   <li>vanilla performs lighting inline while generating chunks;</li>
  *   <li>Alfheim's deferred queue is explicitly flushed at each barrier;</li>
  *   <li>Pulsar's asynchronous queues are polled until queued and in-flight
- *       work has finished.</li>
+ *       work has finished;</li>
+ *   <li>Starlight lights populated chunks inline and synchronously propagates
+ *       the finalization edits.</li>
  * </ul>
  *
  * <p>The headline metric is total wall time until every measured batch is
- * generated and fully lit. Batch and region distributions expose variance;
+ * submitted and finalized, including support chunks. Generation results use
+ * the {@code halo2-score-core-v3} protocol and cannot be compared with earlier
+ * no-halo runs. Batch and region distributions expose variance;
  * Pulsar worker CPU time is supplemental because parallel CPU seconds are not
  * interchangeable with elapsed wall time. {@code /lightbench bulk} remains a
  * separate whole-square throughput stress test.
@@ -39,7 +45,8 @@ import org.apache.logging.log4j.Logger;
  *
  * <p>Completed generation runs write a versioned JSON report to the world's
  * {@code lightbench-results} directory. Raw batch data is recorded into
- * preallocated primitive arrays; environment collection, hashing,
+ * preallocated primitive arrays; terrain and light hashes are collected from
+ * retained core chunks after timed work. Environment collection,
  * serialization and file I/O happen only after measured phases finish.
  */
 @Mod(modid = Tags.ID, name = Tags.NAME, version = Tags.VERSION, acceptedMinecraftVersions = "[1.12.2]")

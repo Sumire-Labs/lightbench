@@ -33,16 +33,18 @@ import net.minecraftforge.fml.common.Loader;
  * to a 101x101 warmup core, then measures 36 separate 17x17 cores. A fixed
  * two-chunk support halo is submitted around every core; five chunks are
  * submitted at a time and every batch waits until lighting has fully
- * converged. After the timed phases, each scored core and its immediate
- * support halo are checked and per-core terrain/light hashes are recorded.
+ * converged. A timed finalization checkpoint revisits each already-populated
+ * chunk in the scored core and its immediate halo, calls the public lighting
+ * check/tick hooks with a retained 3x3 neighborhood, and drains once more.
+ * After that timed finalization, per-core terrain/light hashes are recorded.
  * Coordinates are chunk coordinates, so +/-10000 means roughly +/-160000
  * blocks from spawn.
  *
  * <p>{@code /lightbench bulk} retains this port's previous contiguous-square
  * throughput test. It generates the whole square before performing one final
  * light barrier, so its result answers a different question from {@code gen}.
- * Generation audit results use a new protocol and are not directly comparable
- * to results from the earlier no-support-halo generation workload.
+ * Generation audit results use {@code halo2-score-core-v3} and are not directly
+ * comparable to results from earlier generation workloads.
  */
 public class CommandLightbench extends CommandBase {
 
@@ -322,6 +324,10 @@ public class CommandLightbench extends CommandBase {
                 GEN_REGION_STRIDE,
                 GEN_BATCH_SIZE);
         plan.json.addProperty("generation_protocol", GenerationAudit.PROTOCOL);
+        plan.json.addProperty("completion_barrier", "after_each_submission_batch_plus_timed_finalization_checkpoint");
+        plan.json.addProperty(
+                "finalization_checkpoint",
+                "check_light_then_on_tick_false_on_populated_core_plus_validation_halo_and_drain");
         plan.json.addProperty("engine_light_readiness_flag", engineLightReadinessFlag);
         plan.json.addProperty("support_halo_chunks_per_side", GenerationAudit.SUPPORT_HALO);
         plan.json.addProperty("validation_halo_chunks_per_side", GenerationAudit.VALIDATION_HALO);
@@ -499,10 +505,14 @@ public class CommandLightbench extends CommandBase {
         final long[] batchBarrierTimes = new long[batchCount];
         final int[] regionChunkCounts = new int[regions.size()];
         final int[] regionBatchCounts = new int[regions.size()];
+        final long[] regionFinalizationNanos = new long[regions.size()];
+        final GenerationAudit.FinalizationResult[] regionFinalization =
+                new GenerationAudit.FinalizationResult[regions.size()];
         final long cpuBefore = probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
         final long wallStart = System.nanoTime();
         long provideNanos = 0;
         long barrierNanos = 0;
+        long finalizationNanos = 0;
         int batchIndex = 0;
         final Map<Long, Chunk> retainedChunks = new LinkedHashMap<>();
 
@@ -544,6 +554,11 @@ public class CommandLightbench extends CommandBase {
                 batchBarrierTimes[batchIndex] = barrier;
                 ++batchIndex;
             }
+            final long finalizationStart = System.nanoTime();
+            regionFinalization[regionIndex] = GenerationAudit.finalizeRegion(regionPlan, retainedChunks);
+            probe.drainLight();
+            regionFinalizationNanos[regionIndex] = System.nanoTime() - finalizationStart;
+            finalizationNanos += regionFinalizationNanos[regionIndex];
             regionTimes[regionIndex] = System.nanoTime() - regionStart;
             regionChunkCounts[regionIndex] = region.size();
             regionBatchCounts[regionIndex] = batchIndex - firstBatchInRegion;
@@ -556,13 +571,14 @@ public class CommandLightbench extends CommandBase {
                 String.format(
                         Locale.ROOT,
                         "%s: %d chunks | %d batches | provide calls %.2fs | light barriers %.2fs"
-                                + " | total-until-lit %.2fs | %.1f submitted chunks/s"
+                                + " | finalization %.2fs | total-until-lit %.2fs | %.1f submitted chunks/s"
                                 + " | scored core %d | support %d",
                         label,
                         chunkCount,
                         batchCount,
                         provideNanos * 1.0e-9,
                         barrierNanos * 1.0e-9,
+                        finalizationNanos * 1.0e-9,
                         total * 1.0e-9,
                         chunkCount / (total * 1.0e-9),
                         coreCount,
@@ -580,12 +596,18 @@ public class CommandLightbench extends CommandBase {
                     String.format(Locale.ROOT, "%s pulsar worker cpu: %.2fs", label, (cpuAfter - cpuBefore) * 1.0e-9));
         }
         final long workerCpuNanos = cpuBefore >= 0 && cpuAfter >= 0 ? cpuAfter - cpuBefore : -1;
+        int finalizationChunkCount = 0;
+        for (final GenerationAudit.FinalizationResult result : regionFinalization) {
+            finalizationChunkCount += result.chunkCount;
+        }
         final BenchmarkPhaseResult phase = new BenchmarkPhaseResult(
                 label,
                 chunkCount,
                 batchSize,
                 provideNanos,
                 barrierNanos,
+                finalizationNanos,
+                finalizationChunkCount,
                 total,
                 workerCpuNanos,
                 new BenchmarkPhaseResult.BatchSamples(
@@ -599,11 +621,26 @@ public class CommandLightbench extends CommandBase {
                         batchProvideTimes,
                         batchBarrierTimes,
                         batchTimes),
-                new BenchmarkPhaseResult.RegionSamples(regionChunkCounts, regionBatchCounts, regionTimes));
+                new BenchmarkPhaseResult.RegionSamples(
+                        regionChunkCounts,
+                        regionBatchCounts,
+                        regionTimes,
+                        regionFinalizationNanos,
+                        Arrays.stream(regionFinalization)
+                                .mapToInt(result -> result.chunkCount)
+                                .toArray()));
         final List<GenerationAudit.RegionResult> audits = new ArrayList<>(regions.size());
-        for (final GenerationAudit.RegionPlan region : regions) {
+        for (int index = 0; index < regions.size(); ++index) {
+            final GenerationAudit.RegionPlan region = regions.get(index);
             audits.add(GenerationAudit.auditRegion(
-                    label, region, retainedChunks, probe, world.provider.hasSkyLight(), hashCore));
+                    label,
+                    region,
+                    retainedChunks,
+                    probe,
+                    world.provider.hasSkyLight(),
+                    hashCore,
+                    regionFinalizationNanos[index],
+                    regionFinalization[index]));
         }
         return new PhaseRun(phase, audits);
     }

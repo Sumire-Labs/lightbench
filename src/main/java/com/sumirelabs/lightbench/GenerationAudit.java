@@ -31,7 +31,7 @@ final class GenerationAudit {
 
     static final int SUPPORT_HALO = 2;
     static final int VALIDATION_HALO = 1;
-    static final String PROTOCOL = "halo2-score-core-v2";
+    static final String PROTOCOL = "halo2-score-core-v3";
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final DateTimeFormatter FILE_TIME =
@@ -71,13 +71,53 @@ final class GenerationAudit {
         return result;
     }
 
+    /** Revisit only retained, already terrain-populated chunks with a complete retained 3x3. */
+    static FinalizationResult finalizeRegion(final RegionPlan plan, final Map<Long, Chunk> retainedChunks) {
+        final List<Chunk> eligible = new ArrayList<>(plan.validation.size());
+        for (final ChunkPos position : plan.validation) {
+            final Chunk chunk = retainedChunks.get(key(position));
+            if (chunk == null) {
+                continue;
+            }
+            boolean fullNeighborhood = true;
+            for (int dx = -1; dx <= 1 && fullNeighborhood; ++dx) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    if (!retainedChunks.containsKey(key(new ChunkPos(position.x + dx, position.z + dz)))) {
+                        fullNeighborhood = false;
+                        break;
+                    }
+                }
+            }
+            if (!mayFinalizeChunk(chunk.isTerrainPopulated(), fullNeighborhood)) {
+                continue;
+            }
+            eligible.add(chunk);
+        }
+        // The first checkpoint initializes engine-owned chunk state. Alfheim may leave its
+        // vanilla light-populated flag false until every neighbor has initialized; the second
+        // public tick hook retries that completion and processes deferred gap rechecks.
+        for (final Chunk chunk : eligible) {
+            chunk.checkLight();
+        }
+        for (final Chunk chunk : eligible) {
+            chunk.onTick(false);
+        }
+        return new FinalizationResult(eligible.size(), eligible.size(), eligible.size());
+    }
+
+    static boolean mayFinalizeChunk(final boolean terrainPopulated, final boolean fullNeighborhood) {
+        return terrainPopulated && fullNeighborhood;
+    }
+
     static RegionResult auditRegion(
             final String phase,
             final RegionPlan plan,
             final Map<Long, Chunk> retainedChunks,
             final LightProbe probe,
             final boolean hasSky,
-            final boolean hashCore)
+            final boolean hashCore,
+            final long finalizationNanos,
+            final FinalizationResult finalization)
             throws Exception {
         final JsonObject json = new JsonObject();
         json.addProperty("phase", phase);
@@ -87,6 +127,10 @@ final class GenerationAudit {
         json.addProperty("core_chunk_count", plan.core.size());
         json.addProperty("support_halo_chunks", plan.support.size());
         json.addProperty("submitted_chunk_count", plan.submissionOrder.size());
+        json.addProperty("finalization_nanos", finalizationNanos);
+        json.addProperty("finalization_chunk_count", finalization.chunkCount);
+        json.addProperty("direct_check_light_calls", finalization.checkLightCalls);
+        json.addProperty("on_tick_false_calls", finalization.onTickCalls);
         json.addProperty("validation_halo_chunks", plan.validation.size() - plan.core.size());
         json.addProperty("engine_light_readiness_flag", probe.chunkLightReadinessName());
 
@@ -210,8 +254,11 @@ final class GenerationAudit {
         plan.addProperty("validation_halo_chunks_per_side", VALIDATION_HALO);
         plan.addProperty("freshness_halo_chunks_per_side", freshnessHalo);
         plan.addProperty("submission_traversal", "center_out_spiral_over_core_plus_support");
-        plan.addProperty("completion_barrier", "after_each_submission_batch");
-        plan.addProperty("hash_scope", "core_only_after_final_barrier");
+        plan.addProperty("completion_barrier", "after_each_submission_batch_plus_timed_finalization_checkpoint");
+        plan.addProperty(
+                "finalization_checkpoint",
+                "check_light_then_on_tick_false_on_populated_core_plus_validation_halo_and_drain");
+        plan.addProperty("hash_scope", "core_only_after_timed_finalization_checkpoint");
         plan.addProperty("engine_light_readiness_flag", LightProbe.readinessName(engine));
         plan.addProperty("terrain_hash", "sha256_block_registry_state_ids_yzx_plus_biome_bytes_v1");
         plan.addProperty("light_hash", "sha256_block_then_sky_nibbles_yzx_v1");
@@ -410,6 +457,18 @@ final class GenerationAudit {
             this.phase = phase;
             this.json = json;
             this.valid = valid;
+        }
+    }
+
+    static final class FinalizationResult {
+        final int chunkCount;
+        final int checkLightCalls;
+        final int onTickCalls;
+
+        private FinalizationResult(final int chunkCount, final int checkLightCalls, final int onTickCalls) {
+            this.chunkCount = chunkCount;
+            this.checkLightCalls = checkLightCalls;
+            this.onTickCalls = onTickCalls;
         }
     }
 }

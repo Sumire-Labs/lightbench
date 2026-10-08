@@ -24,7 +24,7 @@ The default `gen` scored-core plan is:
 
 Before any chunk is requested, Lightbench checks every target region plus a one-chunk border using the provider's non-generating existence query. If even one of those chunks is loaded, saved, or waiting to be saved, the command stops without starting the benchmark. This prevents an accidentally reused world from producing artificially low disk-load results and keeps pre-existing neighboring chunks from changing 1.12.2 population behavior.
 
-The existence check includes the submitted support halo. Vanilla population needs east/south/southeast neighbors, so a requested square alone can leave its outer chunks unpopulated. The new `halo2-score-core-v1` protocol checks core and immediate-halo population/light readiness and writes an untimed per-core terrain/light SHA-256 audit through retained chunk references. Do not mix this protocol with historical generation results. Suppress rankings when terrain or light hashes differ across runs.
+The existence check includes the submitted support halo. Vanilla population needs east/south/southeast neighbors, so a requested square alone can leave its outer chunks unpopulated. The `halo2-score-core-v3` protocol submits a two-chunk support halo, then times a shared completion checkpoint over already-populated chunks with full retained neighborhoods. It checks engine-specific readiness and writes an untimed per-core terrain/light SHA-256 audit through retained chunk references. Do not mix it with historical generation results. The offline comparator pairs and validates each audit sidecar, checks finalization counts against raw phase/region samples, and rejects cross-run terrain or light hash differences.
 
 For a shorter controlled run, `/lightbench gen 8 4 8` scores four radius-8 cores after a radius-8 warmup. The syntax is `gen [coreRadius] [regions] [warmupRadius]`.
 
@@ -94,13 +94,13 @@ Raw observations are stored in preallocated primitive arrays while the benchmark
 
 ## Comparing saved runs
 
-Copy only the JSON files you want to compare into one directory, then run the offline comparator from the Lightbench source directory:
+Copy the main JSON results you want to compare and their paired generation audit sidecars into one directory, then run the offline comparator from the Lightbench source directory:
 
 ```powershell
 .\gradlew.bat compareBenchmarks "-PbenchmarkResults=C:\Benchmarks\lightbench-results"
 ```
 
-The directory is searched recursively. Individual files or multiple paths can also be supplied; quote the property when using Windows' semicolon path separator:
+The directory is searched recursively for main result JSON files; paired `*-gen-audit-*` sidecars are validated automatically and are not treated as standalone inputs. Individual files or multiple paths can also be supplied; quote the property when using Windows' semicolon path separator:
 
 ```powershell
 .\gradlew.bat compareBenchmarks "-PbenchmarkResults=C:\Benchmarks\vanilla;C:\Benchmarks\pulsar"
@@ -113,13 +113,15 @@ Successful comparisons create a new timestamped directory under `build/lightbenc
 
 The comparator is built from a separate offline-tool source set and is not included in the distributable Lightbench Mod JAR.
 
-Before writing either file, the comparator validates every result independently. For `gen` and `bulk`, it recalculates totals and percentiles from the raw batch and region samples. For `updates`, it additionally verifies the fixed protocol, controlled-platform counts, engine-specific completion and light-reading adapters, phase order and positions, all 200 sample ordinals and correctness markers, each timing interval, and all three raw-derived timing distributions. It then requires exact agreement on the schema, benchmark mode and plan, seed, dimension, applicable preflight data, Lightbench and game versions, JVM and machine details, world and server settings, config fingerprint, phase layout, and every non-engine mod. A mismatch exits without creating a report and lists each condition that differed.
+`BenchmarkCompare` handles `gen`, `bulk` and `updates`; it does not aggregate TPS or spike reports and it groups runs by engine ID. Keep Pulsar latest and release builds as separate variants in a stage-keyed external aggregator. The `bulk` workload remains a separate legacy square-generation test: it has no v3 support-halo/core-parity audit, and no bulk measurements are part of the current comparison.
+
+Before writing either file, the comparator validates every result independently. For `gen` and `bulk`, it recalculates totals and percentiles from the raw batch and region samples. Audited generation runs must have one timestamp/engine/dimension-matched v3 sidecar; the comparator verifies engine readiness, scored coordinates, terrain/light hashes, and finalization counts/times against the main report. It compares all scored hashes across runs and refuses mixed legacy and audited protocols. For `updates`, it additionally verifies the fixed protocol, controlled-platform counts, engine-specific completion and light-reading adapters, phase order and positions, all 200 sample ordinals and correctness markers, each timing interval, and all three raw-derived timing distributions. It then requires exact agreement on the schema, benchmark mode and plan, seed, dimension, applicable preflight data, Lightbench and game versions, JVM and machine details, world and server settings, config fingerprint, phase layout, and every non-engine mod. A mismatch exits without creating a report and lists each condition that differed.
 
 Measurement-window GC deltas and Pulsar worker CPU time are reported but are not compatibility conditions: they are observations that can legitimately vary between otherwise equivalent repetitions. If a run suffered GC or is an obvious outlier, retain and disclose it; collect more repetitions instead of silently deleting inconvenient samples.
 
 The comparator also refuses a run if its config fingerprint was unavailable, a file-backed mod could not be hashed, or a mod was loaded from an unpacked development directory. Use packaged JARs for publishable measurements; otherwise exact code equality cannot be established from the report.
 
-Pulsar and Alfheim are treated as the engine choices, so their mod entries may differ between engine groups. Repeated runs of one engine must still use exactly the same version and JAR hash. Other known-safe differences can be excluded explicitly with `-PbenchmarkIgnoreMods=id1,id2`, but doing so weakens the comparability check and should be disclosed with published results.
+Pulsar, Alfheim and Starlight are treated as the engine choices, so their mod entries may differ between engine groups. Repeated runs of one engine must still use exactly the same version and JAR hash. Other known-safe differences can be excluded explicitly with `-PbenchmarkIgnoreMods=id1,id2`, but doing so weakens the comparability check and should be disclosed with published results.
 
 The config fingerprint covers the benchmark-relevant contents of the complete `config` directory. It excludes Cleanroom's `cleanroom_load_timings.dat`, which is a measured startup-time cache, and canonicalizes `splash.properties` so Forge's rewritten timestamp comment does not change the fingerprint; both rules are recorded in the result. All actual property values remain fingerprinted. When switching engines in one instance, retain every engine's config file and keep every other config file byte-for-byte identical for all runs; otherwise the comparator deliberately refuses the comparison.
 
