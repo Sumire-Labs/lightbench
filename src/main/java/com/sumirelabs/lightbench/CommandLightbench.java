@@ -1,12 +1,16 @@
 package com.sumirelabs.lightbench;
 
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import net.minecraft.command.CommandBase;
 import net.minecraft.command.CommandException;
@@ -20,19 +24,25 @@ import net.minecraft.world.World;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.IChunkProvider;
 import net.minecraft.world.gen.ChunkProviderServer;
+import net.minecraftforge.fml.common.Loader;
 
 /**
  * Deterministic generation and lighting benchmarks.
  *
- * <p>{@code /lightbench gen} follows the original lightbench shape: it warms
- * up on a 101x101 region, then measures 36 separate 17x17 regions. Work is
- * submitted five chunks at a time and every batch waits until lighting has
- * fully converged. Coordinates are chunk coordinates, so +/-10000 means
- * roughly +/-160000 blocks from spawn.
+ * <p>{@code /lightbench gen [coreRadius] [regions] [warmupRadius]} defaults
+ * to a 101x101 warmup core, then measures 36 separate 17x17 cores. A fixed
+ * two-chunk support halo is submitted around every core; five chunks are
+ * submitted at a time and every batch waits until lighting has fully
+ * converged. After the timed phases, each scored core and its immediate
+ * support halo are checked and per-core terrain/light hashes are recorded.
+ * Coordinates are chunk coordinates, so +/-10000 means roughly +/-160000
+ * blocks from spawn.
  *
  * <p>{@code /lightbench bulk} retains this port's previous contiguous-square
  * throughput test. It generates the whole square before performing one final
  * light barrier, so its result answers a different question from {@code gen}.
+ * Generation audit results use a new protocol and are not directly comparable
+ * to results from the earlier no-support-halo generation workload.
  */
 public class CommandLightbench extends CommandBase {
 
@@ -57,7 +67,8 @@ public class CommandLightbench extends CommandBase {
 
     @Override
     public String getUsage(final ICommandSender sender) {
-        return "/lightbench gen | /lightbench bulk [radius] [warmupRadius]"
+        return "/lightbench gen [coreRadius] [regions] [warmupRadius]"
+                + " | /lightbench bulk [radius] [warmupRadius]"
                 + " | /lightbench updates"
                 + " | /lightbench edits [size] [reps]"
                 + " | /lightbench tps <editsPerTick> [seconds] | /lightbench tps sweep [seconds]"
@@ -143,10 +154,13 @@ public class CommandLightbench extends CommandBase {
             }
 
             if (args.length == 0 || "gen".equalsIgnoreCase(args[0])) {
-                if (args.length > 1) {
+                if (args.length > 4) {
                     throw new WrongUsageException(getUsage(sender));
                 }
-                runGenerationBenchmark(sender, world, probe);
+                final int coreRadius = args.length > 1 ? parseInt(args[1], 0, 17) : GEN_REGION_RADIUS;
+                final int regionCount = args.length > 2 ? parseInt(args[2], 1, GEN_REGION_COUNT) : GEN_REGION_COUNT;
+                final int warmupRadius = args.length > 3 ? parseInt(args[3], 0, GEN_WARMUP_RADIUS) : GEN_WARMUP_RADIUS;
+                runGenerationBenchmark(sender, world, probe, coreRadius, regionCount, warmupRadius);
                 return;
             }
 
@@ -185,40 +199,83 @@ public class CommandLightbench extends CommandBase {
         }
     }
 
-    private void runGenerationBenchmark(final ICommandSender sender, final World world, final LightProbe probe)
+    private void runGenerationBenchmark(
+            final ICommandSender sender,
+            final World world,
+            final LightProbe probe,
+            final int coreRadius,
+            final int regionCount,
+            final int warmupRadius)
             throws Exception {
+        requireUnambiguousGenerationEngine(probe);
         final IChunkProvider provider = world.getChunkProvider();
-        final int warmupChunks = squareChunkCount(GEN_WARMUP_RADIUS);
-        final int chunksPerRegion = squareChunkCount(GEN_REGION_RADIUS);
-        final int measuredChunks = chunksPerRegion * GEN_REGION_COUNT;
-        final List<List<ChunkPos>> warmupRegions =
-                Collections.singletonList(createSquareRegion(GEN_WARMUP_CENTER, GEN_WARMUP_CENTER, GEN_WARMUP_RADIUS));
-        final List<List<ChunkPos>> measuredRegions = createGenerationTestRegions();
-        final List<List<ChunkPos>> allRegions = new ArrayList<>(1 + measuredRegions.size());
+        final List<GenerationAudit.RegionPlan> warmupRegions = new ArrayList<>(warmupRadius > 0 ? 1 : 0);
+        if (warmupRadius > 0) {
+            warmupRegions.add(GenerationAudit.region(GEN_WARMUP_CENTER, GEN_WARMUP_CENTER, warmupRadius));
+        }
+        final List<GenerationAudit.RegionPlan> measuredRegions = createGenerationAuditRegions(coreRadius, regionCount);
+        final List<GenerationAudit.RegionPlan> allRegions =
+                new ArrayList<>(warmupRegions.size() + measuredRegions.size());
         allRegions.addAll(warmupRegions);
         allRegions.addAll(measuredRegions);
+        final int coreChunksPerRegion = squareChunkCount(coreRadius);
+        final int supportChunksPerRegion =
+                squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO) - coreChunksPerRegion;
+        final int submittedChunksPerRegion = coreChunksPerRegion + supportChunksPerRegion;
+        final int measuredCoreChunks = coreChunksPerRegion * regionCount;
+        final int measuredSubmittedChunks = submittedChunksPerRegion * regionCount;
 
         say(
                 sender,
                 "engine: " + probe.engine().name().toLowerCase(Locale.ROOT)
                         + " | seed: " + world.getSeed()
-                        + " | mode: gen (batch " + GEN_BATCH_SIZE + ", wait after every batch)");
+                        + " | mode: gen " + GenerationAudit.PROTOCOL
+                        + " (batch " + GEN_BATCH_SIZE + ", wait after every batch)");
         say(
                 sender,
-                "gen plan: warmup " + warmupChunks + " chunks at -10000; test " + GEN_REGION_COUNT + " x "
-                        + chunksPerRegion + " = " + measuredChunks + " chunks from +10000");
-        final PreflightResult preflight = requireFreshFootprint(sender, provider, allRegions);
+                "gen plan: warmup core " + (warmupRadius > 0 ? squareChunkCount(warmupRadius) : 0)
+                        + " at -10000; test " + regionCount + " x " + coreChunksPerRegion + " = "
+                        + measuredCoreChunks + " scored core chunks, " + measuredSubmittedChunks
+                        + " total submissions including " + (supportChunksPerRegion * regionCount) + " support chunks");
+        final PreflightResult preflight =
+                requireFreshFootprint(sender, provider, GenerationAudit.preflightRegions(allRegions));
         if (!preflight.fresh) {
             return;
         }
 
         final String startedAtUtc = BenchmarkReport.nowUtc();
         final List<BenchmarkPhaseResult> phases = new ArrayList<>(2);
-        phases.add(runBatchedRegions(sender, world, probe, "gen warmup", warmupRegions, GEN_BATCH_SIZE));
-        queueUnloadRegions(provider, warmupRegions);
+        final List<GenerationAudit.RegionResult> auditResults = new ArrayList<>();
+        if (!warmupRegions.isEmpty()) {
+            final PhaseRun warmup =
+                    runBatchedRegions(sender, world, probe, "gen warmup", warmupRegions, GEN_BATCH_SIZE, false);
+            phases.add(warmup.phase);
+            auditResults.addAll(warmup.auditResults);
+            queueUnloadRegions(provider, GenerationAudit.preflightRegions(warmupRegions));
+        }
 
-        phases.add(runBatchedRegions(sender, world, probe, "gen test", measuredRegions, GEN_BATCH_SIZE));
-        queueUnloadRegions(provider, measuredRegions);
+        final PhaseRun measured =
+                runBatchedRegions(sender, world, probe, "gen test", measuredRegions, GEN_BATCH_SIZE, true);
+        phases.add(measured.phase);
+        auditResults.addAll(measured.auditResults);
+        queueUnloadRegions(provider, GenerationAudit.preflightRegions(measuredRegions));
+        final JsonObject auditReport = GenerationAudit.createReport(
+                world,
+                startedAtUtc,
+                probe.engine().name().toLowerCase(Locale.ROOT),
+                world.getSeed(),
+                coreRadius,
+                regionCount,
+                warmupRadius,
+                FRESHNESS_HALO,
+                auditResults);
+        final Path auditPath =
+                GenerationAudit.write(world, startedAtUtc, probe.engine().name().toLowerCase(Locale.ROOT), auditReport);
+        say(sender, "generation audit saved: " + auditPath.toAbsolutePath());
+        if (!auditReport.get("valid").getAsBoolean()) {
+            throw new IllegalStateException(
+                    "generation audit found an unpopulated or unready scored chunk; result is invalid");
+        }
         writeBenchmarkReport(
                 sender,
                 world,
@@ -226,15 +283,92 @@ public class CommandLightbench extends CommandBase {
                 "gen",
                 startedAtUtc,
                 preflight,
-                BenchmarkReport.generationPlan(
-                        GEN_WARMUP_CENTER,
-                        GEN_WARMUP_RADIUS,
-                        GEN_TEST_CENTER,
-                        GEN_REGION_RADIUS,
-                        GEN_REGION_COUNT,
-                        GEN_REGION_STRIDE,
-                        GEN_BATCH_SIZE),
+                createAuditedGenerationPlan(coreRadius, regionCount, warmupRadius, probe.chunkLightReadinessName()),
                 phases);
+    }
+
+    private static void requireUnambiguousGenerationEngine(final LightProbe probe) {
+        final boolean pulsarLoaded = Loader.isModLoaded("pulsar");
+        final boolean alfheimLoaded = Loader.isModLoaded("alfheim");
+        final boolean starlightLoaded = Loader.isModLoaded("starlight");
+        final int loadedCount = (pulsarLoaded ? 1 : 0) + (alfheimLoaded ? 1 : 0) + (starlightLoaded ? 1 : 0);
+        if (loadedCount > 1) {
+            throw new IllegalStateException("multiple supported light engines are loaded; select exactly one");
+        }
+        final LightProbe.Engine expected = pulsarLoaded
+                ? LightProbe.Engine.PULSAR
+                : alfheimLoaded
+                        ? LightProbe.Engine.ALFHEIM
+                        : starlightLoaded ? LightProbe.Engine.STARLIGHT : LightProbe.Engine.VANILLA;
+        if (probe.engine() != expected) {
+            throw new IllegalStateException(
+                    "loaded light engine does not match the detected completion adapter (expected "
+                            + expected.name().toLowerCase(Locale.ROOT)
+                            + ", detected " + probe.engine().name().toLowerCase(Locale.ROOT) + ")");
+        }
+    }
+
+    static BenchmarkReport.Plan createAuditedGenerationPlan(
+            final int coreRadius,
+            final int regionCount,
+            final int warmupRadius,
+            final String engineLightReadinessFlag) {
+        final BenchmarkReport.Plan plan = BenchmarkReport.generationPlan(
+                GEN_WARMUP_CENTER,
+                warmupRadius + GenerationAudit.SUPPORT_HALO,
+                GEN_TEST_CENTER,
+                coreRadius + GenerationAudit.SUPPORT_HALO,
+                regionCount,
+                GEN_REGION_STRIDE,
+                GEN_BATCH_SIZE);
+        plan.json.addProperty("generation_protocol", GenerationAudit.PROTOCOL);
+        plan.json.addProperty("engine_light_readiness_flag", engineLightReadinessFlag);
+        plan.json.addProperty("support_halo_chunks_per_side", GenerationAudit.SUPPORT_HALO);
+        plan.json.addProperty("validation_halo_chunks_per_side", GenerationAudit.VALIDATION_HALO);
+        plan.json.addProperty("scored_core_radius", coreRadius);
+        plan.json.addProperty("scored_core_chunks_per_region", squareChunkCount(coreRadius));
+        plan.json.addProperty("scored_core_chunk_count", squareChunkCount(coreRadius) * regionCount);
+        plan.json.addProperty(
+                "support_halo_chunks_per_region",
+                squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO) - squareChunkCount(coreRadius));
+        plan.json.addProperty(
+                "support_chunk_count",
+                (squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO) - squareChunkCount(coreRadius))
+                        * regionCount);
+        plan.json.addProperty(
+                "submitted_chunks_per_region", squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO));
+        plan.json.addProperty(
+                "submitted_chunk_count", squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO) * regionCount);
+
+        final JsonObject test = plan.json.getAsJsonObject("test");
+        test.addProperty("traversal", "center_out_spiral_over_core_plus_support");
+        test.addProperty("scored_core_radius", coreRadius);
+        test.addProperty("scored_core_chunks_per_region", squareChunkCount(coreRadius));
+        test.addProperty("scored_core_chunk_count", squareChunkCount(coreRadius) * regionCount);
+        test.addProperty(
+                "support_halo_chunks_per_region",
+                squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO) - squareChunkCount(coreRadius));
+        test.addProperty(
+                "support_chunk_count",
+                (squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO) - squareChunkCount(coreRadius))
+                        * regionCount);
+        test.addProperty("submitted_chunks_per_region", squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO));
+        test.addProperty(
+                "submitted_chunk_count", squareChunkCount(coreRadius + GenerationAudit.SUPPORT_HALO) * regionCount);
+
+        if (warmupRadius > 0) {
+            final JsonObject warmup = plan.json.getAsJsonObject("warmup");
+            warmup.addProperty("scored_core_radius", warmupRadius);
+            warmup.addProperty("scored_core_chunks", squareChunkCount(warmupRadius));
+            warmup.addProperty("support_halo_chunks_per_side", GenerationAudit.SUPPORT_HALO);
+            warmup.addProperty(
+                    "support_halo_chunks",
+                    squareChunkCount(warmupRadius + GenerationAudit.SUPPORT_HALO) - squareChunkCount(warmupRadius));
+            warmup.addProperty("submitted_chunks", squareChunkCount(warmupRadius + GenerationAudit.SUPPORT_HALO));
+        } else {
+            plan.json.add("warmup", JsonNull.INSTANCE);
+        }
+        return plan;
     }
 
     private void runBulkBenchmark(
@@ -332,21 +466,25 @@ public class CommandLightbench extends CommandBase {
         }
     }
 
-    private BenchmarkPhaseResult runBatchedRegions(
+    private PhaseRun runBatchedRegions(
             final ICommandSender sender,
             final World world,
             final LightProbe probe,
             final String label,
-            final List<List<ChunkPos>> regions,
-            final int batchSize)
+            final List<GenerationAudit.RegionPlan> regions,
+            final int batchSize,
+            final boolean hashCore)
             throws Exception {
         final IChunkProvider provider = world.getChunkProvider();
         int chunkCount = 0;
         int batchCount = 0;
-        for (final List<ChunkPos> region : regions) {
-            chunkCount += region.size();
-            batchCount += (region.size() + batchSize - 1) / batchSize;
+        int coreCount = 0;
+        for (final GenerationAudit.RegionPlan region : regions) {
+            chunkCount += region.submissionOrder.size();
+            coreCount += region.core.size();
+            batchCount += (region.submissionOrder.size() + batchSize - 1) / batchSize;
         }
+        final int supportCount = chunkCount - coreCount;
 
         final long[] batchTimes = new long[batchCount];
         final long[] regionTimes = new long[regions.size()];
@@ -366,9 +504,11 @@ public class CommandLightbench extends CommandBase {
         long provideNanos = 0;
         long barrierNanos = 0;
         int batchIndex = 0;
+        final Map<Long, Chunk> retainedChunks = new LinkedHashMap<>();
 
         for (int regionIndex = 0; regionIndex < regions.size(); ++regionIndex) {
-            final List<ChunkPos> region = regions.get(regionIndex);
+            final GenerationAudit.RegionPlan regionPlan = regions.get(regionIndex);
+            final List<ChunkPos> region = regionPlan.submissionOrder;
             final long regionStart = System.nanoTime();
             final int firstBatchInRegion = batchIndex;
             for (int first = 0; first < region.size(); first += batchSize) {
@@ -378,7 +518,11 @@ public class CommandLightbench extends CommandBase {
                 for (int index = first; index < end; ++index) {
                     final ChunkPos chunk = region.get(index);
                     final long provideStart = System.nanoTime();
-                    provider.provideChunk(chunk.x, chunk.z);
+                    final Chunk generated = provider.provideChunk(chunk.x, chunk.z);
+                    if (generated == null) {
+                        throw new IllegalStateException("chunk provider returned null for " + chunk);
+                    }
+                    retainedChunks.put(chunkKey(chunk), generated);
                     final long provide = System.nanoTime() - provideStart;
                     provideNanos += provide;
                     batchProvideNanos += provide;
@@ -412,17 +556,23 @@ public class CommandLightbench extends CommandBase {
                 String.format(
                         Locale.ROOT,
                         "%s: %d chunks | %d batches | provide calls %.2fs | light barriers %.2fs"
-                                + " | total-until-lit %.2fs | %.1f chunks/s",
+                                + " | total-until-lit %.2fs | %.1f submitted chunks/s"
+                                + " | scored core %d | support %d",
                         label,
                         chunkCount,
                         batchCount,
                         provideNanos * 1.0e-9,
                         barrierNanos * 1.0e-9,
                         total * 1.0e-9,
-                        chunkCount / (total * 1.0e-9)));
+                        chunkCount / (total * 1.0e-9),
+                        coreCount,
+                        supportCount));
         report(sender, label + " batch wall (up to " + batchSize + " chunks)", batchTimes);
         if (regionTimes.length > 1) {
-            report(sender, label + " region wall (" + regions.get(0).size() + " chunks)", regionTimes);
+            report(
+                    sender,
+                    label + " region wall (" + regions.get(0).submissionOrder.size() + " submitted chunks)",
+                    regionTimes);
         }
         if (cpuBefore >= 0 && cpuAfter >= 0) {
             say(
@@ -430,7 +580,7 @@ public class CommandLightbench extends CommandBase {
                     String.format(Locale.ROOT, "%s pulsar worker cpu: %.2fs", label, (cpuAfter - cpuBefore) * 1.0e-9));
         }
         final long workerCpuNanos = cpuBefore >= 0 && cpuAfter >= 0 ? cpuAfter - cpuBefore : -1;
-        return new BenchmarkPhaseResult(
+        final BenchmarkPhaseResult phase = new BenchmarkPhaseResult(
                 label,
                 chunkCount,
                 batchSize,
@@ -450,6 +600,12 @@ public class CommandLightbench extends CommandBase {
                         batchBarrierTimes,
                         batchTimes),
                 new BenchmarkPhaseResult.RegionSamples(regionChunkCounts, regionBatchCounts, regionTimes));
+        final List<GenerationAudit.RegionResult> audits = new ArrayList<>(regions.size());
+        for (final GenerationAudit.RegionPlan region : regions) {
+            audits.add(GenerationAudit.auditRegion(
+                    label, region, retainedChunks, probe, world.provider.hasSkyLight(), hashCore));
+        }
+        return new PhaseRun(phase, audits);
     }
 
     static List<List<ChunkPos>> createGenerationTestRegions() {
@@ -457,6 +613,21 @@ public class CommandLightbench extends CommandBase {
         for (int region = 0; region < GEN_REGION_COUNT; ++region) {
             final int center = GEN_TEST_CENTER + region * GEN_REGION_STRIDE;
             regions.add(createSpiralRegion(center, center, GEN_REGION_RADIUS));
+        }
+        return regions;
+    }
+
+    static List<GenerationAudit.RegionPlan> createGenerationAuditRegions(final int coreRadius, final int regionCount) {
+        if (coreRadius < 0 || coreRadius > 17) {
+            throw new IllegalArgumentException("core radius must be between 0 and 17");
+        }
+        if (regionCount < 1 || regionCount > GEN_REGION_COUNT) {
+            throw new IllegalArgumentException("region count must be between 1 and " + GEN_REGION_COUNT);
+        }
+        final List<GenerationAudit.RegionPlan> regions = new ArrayList<>(regionCount);
+        for (int region = 0; region < regionCount; ++region) {
+            final int center = GEN_TEST_CENTER + region * GEN_REGION_STRIDE;
+            regions.add(GenerationAudit.region(center, center, coreRadius));
         }
         return regions;
     }
@@ -719,6 +890,21 @@ public class CommandLightbench extends CommandBase {
                     serverProvider.queueUnload(chunk);
                 }
             }
+        }
+    }
+
+    private static long chunkKey(final ChunkPos chunk) {
+        return ((long) chunk.x << 32) ^ (chunk.z & 0xffffffffL);
+    }
+
+    private static final class PhaseRun {
+
+        private final BenchmarkPhaseResult phase;
+        private final List<GenerationAudit.RegionResult> auditResults;
+
+        private PhaseRun(final BenchmarkPhaseResult phase, final List<GenerationAudit.RegionResult> auditResults) {
+            this.phase = phase;
+            this.auditResults = auditResults;
         }
     }
 

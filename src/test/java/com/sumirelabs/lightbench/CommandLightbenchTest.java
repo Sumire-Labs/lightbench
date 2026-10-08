@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.gson.JsonObject;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -43,6 +44,111 @@ class CommandLightbenchTest {
         assertEquals(10404, chunkCount);
         assertEquals(10404, seen.size());
         assertEquals(2088, batchCount);
+    }
+
+    @Test
+    void auditedGenerationUsesTwoSupportChunksOnEverySideAndRetainsAllCoreCoordinates() {
+        final List<GenerationAudit.RegionPlan> regions = CommandLightbench.createGenerationAuditRegions(8, 4);
+        final Set<Long> submissions = new HashSet<>();
+        int coreCount = 0;
+        int supportCount = 0;
+
+        assertEquals(4, regions.size());
+        for (int regionIndex = 0; regionIndex < regions.size(); ++regionIndex) {
+            final GenerationAudit.RegionPlan region = regions.get(regionIndex);
+            final int center = 10000 + regionIndex * 40;
+            assertEquals(289, region.core.size());
+            assertEquals(441, region.submissionOrder.size());
+            assertEquals(152, region.support.size());
+            assertEquals(361, region.validation.size());
+            for (final ChunkPos chunk : region.core) {
+                assertTrue(Math.abs(chunk.x - center) <= 8);
+                assertTrue(Math.abs(chunk.z - center) <= 8);
+                assertTrue(region.submissionOrder.contains(chunk));
+            }
+            for (final ChunkPos chunk : region.submissionOrder) {
+                assertTrue(Math.abs(chunk.x - center) <= 10);
+                assertTrue(Math.abs(chunk.z - center) <= 10);
+                assertTrue(submissions.add(key(chunk)), "duplicate submitted chunk " + chunk.x + "," + chunk.z);
+            }
+            coreCount += region.core.size();
+            supportCount += region.support.size();
+        }
+
+        assertEquals(1156, coreCount);
+        assertEquals(608, supportCount);
+        assertEquals(1764, submissions.size());
+    }
+
+    @Test
+    void auditedPreflightCoversCoreSupportAndFreshnessBorderWithoutRequestingChunks() {
+        final GenerationAudit.RegionPlan region = GenerationAudit.region(100, -200, 2);
+        final List<ChunkPos> footprint =
+                CommandLightbench.createFreshnessFootprint(GenerationAudit.preflightRegions(Arrays.asList(region)), 1);
+        final Set<Long> positions = new HashSet<>();
+        for (final ChunkPos position : footprint) {
+            assertTrue(positions.add(key(position)));
+        }
+
+        // Core radius 2 + support radius 2 + freshness radius 1 gives radius 5.
+        assertEquals(121, footprint.size());
+        assertTrue(positions.contains(key(new ChunkPos(95, -205))));
+        assertTrue(positions.contains(key(new ChunkPos(105, -195))));
+
+        final RecordingChunkProvider existingSupport = new RecordingChunkProvider(new ChunkPos(105, -195));
+        assertEquals(new ChunkPos(105, -195), CommandLightbench.findFirstGeneratedChunk(existingSupport, footprint));
+        assertEquals(positions.size(), existingSupport.checks);
+    }
+
+    @Test
+    void canonicalHashIsStableAndChangesWhenAnyInputByteChanges() {
+        final byte[] first = {1, 2, 3, 4, 5};
+        final byte[] same = {1, 2, 3, 4, 5};
+        final byte[] changed = {1, 2, 3, 4, 6};
+
+        assertEquals(
+                GenerationAudit.canonicalHash("test-terrain-v1", first),
+                GenerationAudit.canonicalHash("test-terrain-v1", same));
+        assertTrue(!GenerationAudit.canonicalHash("test-terrain-v1", first)
+                .equals(GenerationAudit.canonicalHash("test-terrain-v1", changed)));
+        assertTrue(!GenerationAudit.canonicalHash("test-light-v1", first)
+                .equals(GenerationAudit.canonicalHash("test-terrain-v1", first)));
+    }
+
+    @Test
+    void generationPlanDistinguishesScoredCoreFromTimedSupportSubmissions() {
+        final BenchmarkReport.Plan plan =
+                CommandLightbench.createAuditedGenerationPlan(8, 4, 8, "starlight_chunk_light_ready");
+        final JsonObject json = plan.json;
+        final JsonObject test = json.getAsJsonObject("test");
+        final JsonObject warmup = json.getAsJsonObject("warmup");
+
+        assertEquals(GenerationAudit.PROTOCOL, json.get("generation_protocol").getAsString());
+        assertEquals(
+                "starlight_chunk_light_ready",
+                json.get("engine_light_readiness_flag").getAsString());
+        assertEquals(2, json.get("support_halo_chunks_per_side").getAsInt());
+        assertEquals(8, json.get("scored_core_radius").getAsInt());
+        assertEquals(1156, json.get("scored_core_chunk_count").getAsInt());
+        assertEquals(608, json.get("support_chunk_count").getAsInt());
+        assertEquals(1764, json.get("submitted_chunk_count").getAsInt());
+
+        assertEquals(10, test.get("region_radius").getAsInt());
+        assertEquals(441, test.get("chunks_per_region").getAsInt());
+        assertEquals(1764, test.get("chunk_count").getAsInt());
+        assertEquals(289, test.get("scored_core_chunks_per_region").getAsInt());
+        assertEquals(608, test.get("support_chunk_count").getAsInt());
+
+        assertEquals(10, warmup.get("radius").getAsInt());
+        assertEquals(441, warmup.get("chunk_count").getAsInt());
+        assertEquals(289, warmup.get("scored_core_chunks").getAsInt());
+        assertEquals(152, warmup.get("support_halo_chunks").getAsInt());
+
+        final BenchmarkReport.Plan noWarmup =
+                CommandLightbench.createAuditedGenerationPlan(8, 4, 0, "alfheim_light_initialized");
+        assertTrue(noWarmup.json.get("warmup").isJsonNull());
+        assertEquals(
+                1764, noWarmup.json.getAsJsonObject("test").get("chunk_count").getAsInt());
     }
 
     @Test

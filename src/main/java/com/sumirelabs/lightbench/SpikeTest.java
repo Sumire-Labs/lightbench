@@ -39,7 +39,7 @@ import net.minecraft.world.World;
  */
 public final class SpikeTest {
 
-    private static SpikeTest active;
+    private static volatile SpikeTest active;
 
     private final ICommandSender sender;
     private final World world;
@@ -57,10 +57,14 @@ public final class SpikeTest {
     private boolean armed; // skip the (partial) tick the run was started in
     private int editAcc;
     private long opsDone;
-    private final long cpuBefore;
+    private long cpuBefore;
     // Same guard as TpsTest: whatever comes first ends the run — the tick
     // cap or 3x the requested seconds of wall time.
     private long wallDeadline;
+    private volatile long measurementStarted;
+    private String startedAt = BenchmarkReport.nowUtc();
+    private int settlingTicks = 40;
+    private final boolean[] initialRoof;
 
     private SpikeTest(
             final ICommandSender sender,
@@ -80,10 +84,17 @@ public final class SpikeTest {
         this.size = size;
         this.tickNanos = new long[seconds * 20];
         this.cpuBefore = probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
+        this.initialRoof = TickBenchmarkReport.initialRoof(world, baseX, baseZ, size);
     }
 
     public static boolean isRunning() {
         return active != null;
+    }
+
+    /** Observer API: -1 outside the measured workload; safe from the render thread. */
+    public static int activeRate() {
+        final SpikeTest current = active;
+        return current == null || current.measurementStarted == 0 ? -1 : current.editsPerSec;
     }
 
     /** Queue a single run. Platform prep happens synchronously here (untimed). */
@@ -129,7 +140,13 @@ public final class SpikeTest {
     }
 
     private void tick() {
+        if (this.settlingTicks-- > 0) {
+            return;
+        }
         if (this.wallDeadline == 0) {
+            this.measurementStarted = this.tickStart;
+            this.startedAt = BenchmarkReport.nowUtc();
+            this.cpuBefore = this.probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
             this.wallDeadline = System.nanoTime() + this.tickNanos.length / 20L * 3_000_000_000L;
         }
         // Pace edits evenly across the second (accumulator handles any 1..20 rate).
@@ -152,6 +169,7 @@ public final class SpikeTest {
     private void finish() {
         active = null;
         try {
+            final long measurementWall = System.nanoTime() - this.measurementStarted;
             final long drain = this.probe.drainLight();
             final long cpuAfter = this.cpuBefore >= 0 ? LightProbe.pulsarWorkerCpuNanos() : -1;
             final String engine = this.probe.engine().name().toLowerCase(Locale.ROOT);
@@ -222,6 +240,23 @@ public final class SpikeTest {
             }
             say(this.sender, extra.toString());
             say(this.sender, "spikes: per-tick csv -> " + csv.getAbsolutePath());
+            var raw = TickBenchmarkReport.write(
+                    this.world,
+                    this.probe,
+                    "spikes",
+                    this.startedAt,
+                    this.editsPerSec,
+                    this.tickNanos.length,
+                    Arrays.copyOf(this.tickNanos, this.tickIndex),
+                    this.opsDone,
+                    measurementWall,
+                    drain,
+                    cpuAfter < 0 ? -1 : cpuAfter - this.cpuBefore,
+                    this.baseX,
+                    this.baseZ,
+                    this.size,
+                    this.initialRoof);
+            say(this.sender, "raw result saved: " + raw.toAbsolutePath());
         } catch (final Exception e) {
             Lightbench.LOGGER.error("spike run failed", e);
             say(this.sender, "spike run failed: " + e);

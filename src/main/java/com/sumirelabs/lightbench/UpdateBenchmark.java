@@ -190,8 +190,10 @@ final class UpdateBenchmark {
     private static void requireUnambiguousEngineDetection(final LightProbe probe) {
         final boolean pulsarLoaded = Loader.isModLoaded("pulsar");
         final boolean alfheimLoaded = Loader.isModLoaded("alfheim");
-        if (pulsarLoaded && alfheimLoaded) {
-            throw new IllegalStateException("Pulsar and Alfheim are both loaded; select exactly one light engine");
+        final boolean starlightLoaded = Loader.isModLoaded("starlight");
+        final int loadedEngines = (pulsarLoaded ? 1 : 0) + (alfheimLoaded ? 1 : 0) + (starlightLoaded ? 1 : 0);
+        if (loadedEngines > 1) {
+            throw new IllegalStateException("multiple supported light engines are loaded; select exactly one");
         }
         if (pulsarLoaded && probe.engine() != LightProbe.Engine.PULSAR) {
             throw new IllegalStateException("Pulsar is loaded, but its completion barrier could not be detected");
@@ -199,7 +201,10 @@ final class UpdateBenchmark {
         if (alfheimLoaded && probe.engine() != LightProbe.Engine.ALFHEIM) {
             throw new IllegalStateException("Alfheim is loaded, but its completion barrier could not be detected");
         }
-        if (!pulsarLoaded && !alfheimLoaded && probe.engine() != LightProbe.Engine.VANILLA) {
+        if (starlightLoaded && probe.engine() != LightProbe.Engine.STARLIGHT) {
+            throw new IllegalStateException("Starlight is loaded, but its completion barrier could not be detected");
+        }
+        if (loadedEngines == 0 && probe.engine() != LightProbe.Engine.VANILLA) {
             throw new IllegalStateException("a light-engine adapter was detected without its matching loaded mod");
         }
     }

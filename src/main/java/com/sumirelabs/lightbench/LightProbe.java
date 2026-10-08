@@ -7,6 +7,7 @@ import java.lang.reflect.Method;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.EnumSkyBlock;
 import net.minecraft.world.World;
+import net.minecraft.world.chunk.Chunk;
 
 /**
  * Engine detection + the minimal per-engine adapters, all via reflection so
@@ -17,6 +18,7 @@ public final class LightProbe {
     public enum Engine {
         PULSAR,
         ALFHEIM,
+        STARLIGHT,
         VANILLA
     }
 
@@ -27,6 +29,14 @@ public final class LightProbe {
     private final Object alfheimEngine; // dev.redstudio.alfheim.lighting.LightingEngine
     private final Method alfheimProcess;
     private final Method alfheimCachedLight;
+    private final Object starlightWorldLight; // com.github.starlight.world.WorldLight
+    private final Method starlightPropagateChanges;
+    private final Class<?> starlightLightChunk;
+    private final Method starlightIsLightReady;
+    private final Method starlightGetBlockLight;
+    private final Method starlightGetSkyLight;
+    private final Class<?> readinessChunkType;
+    private final Method chunkLightReady;
 
     private LightProbe(
             final Engine engine,
@@ -35,7 +45,15 @@ public final class LightProbe {
             final Method pulsarAwaitPendingWork,
             final Object alfheimEngine,
             final Method alfheimProcess,
-            final Method alfheimCachedLight) {
+            final Method alfheimCachedLight,
+            final Object starlightWorldLight,
+            final Method starlightPropagateChanges,
+            final Class<?> starlightLightChunk,
+            final Method starlightIsLightReady,
+            final Method starlightGetBlockLight,
+            final Method starlightGetSkyLight,
+            final Class<?> readinessChunkType,
+            final Method chunkLightReady) {
         this.engine = engine;
         this.pulsarManager = pulsarManager;
         this.pulsarHasUpdates = pulsarHasUpdates;
@@ -43,9 +61,21 @@ public final class LightProbe {
         this.alfheimEngine = alfheimEngine;
         this.alfheimProcess = alfheimProcess;
         this.alfheimCachedLight = alfheimCachedLight;
+        this.starlightWorldLight = starlightWorldLight;
+        this.starlightPropagateChanges = starlightPropagateChanges;
+        this.starlightLightChunk = starlightLightChunk;
+        this.starlightIsLightReady = starlightIsLightReady;
+        this.starlightGetBlockLight = starlightGetBlockLight;
+        this.starlightGetSkyLight = starlightGetSkyLight;
+        this.readinessChunkType = readinessChunkType;
+        this.chunkLightReady = chunkLightReady;
     }
 
     public static LightProbe create(final World world) {
+        return createForWorld(world);
+    }
+
+    static LightProbe createForWorld(final Object world) {
         try {
             final Class<?> pulsarWorld = Class.forName("com.sumirelabs.pulsar.world.PulsarWorld");
             if (pulsarWorld.isInstance(world)) {
@@ -54,12 +84,35 @@ public final class LightProbe {
                 if (manager != null) {
                     final Method hasUpdates = manager.getClass().getMethod("hasUpdates");
                     Method awaitPendingWork = null;
+                    Class<?> readinessChunkType = null;
+                    Method chunkLightReady = null;
                     try {
                         awaitPendingWork = manager.getClass().getMethod("awaitPendingWork", int.class, int.class);
                     } catch (final NoSuchMethodException ignored) {
                         // Older Pulsar builds expose only the global pending-work probe.
                     }
-                    return new LightProbe(Engine.PULSAR, manager, hasUpdates, awaitPendingWork, null, null, null);
+                    try {
+                        readinessChunkType = Class.forName("com.sumirelabs.pulsar.api.ExtendedChunk");
+                        chunkLightReady = readinessChunkType.getMethod("pulsar$isLightReady");
+                    } catch (final ReflectiveOperationException ignored) {
+                        // Generation audits report an unavailable readiness flag as unready.
+                    }
+                    return new LightProbe(
+                            Engine.PULSAR,
+                            manager,
+                            hasUpdates,
+                            awaitPendingWork,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            readinessChunkType,
+                            chunkLightReady);
                 }
             }
         } catch (final Throwable ignored) {
@@ -71,19 +124,82 @@ public final class LightProbe {
                         provider.getMethod("getAlfheim$lightingEngine").invoke(world);
                 if (engine != null) {
                     final Method process = engine.getClass().getMethod("processLightUpdates");
+                    final Class<?> chunkLightingData = Class.forName("dev.redstudio.alfheim.api.IChunkLightingData");
                     Method cachedLight = null;
                     try {
-                        cachedLight = Class.forName("dev.redstudio.alfheim.api.IChunkLightingData")
-                                .getMethod("alfheim$getCachedLightFor", EnumSkyBlock.class, BlockPos.class);
+                        cachedLight = chunkLightingData.getMethod(
+                                "alfheim$getCachedLightFor", EnumSkyBlock.class, BlockPos.class);
                     } catch (final ReflectiveOperationException ignored) {
                         // Update-result validation will refuse a flushing fallback.
                     }
-                    return new LightProbe(Engine.ALFHEIM, null, null, null, engine, process, cachedLight);
+                    final Method chunkLightReady = chunkLightingData.getMethod("alfheim$isLightInitialized");
+                    return new LightProbe(
+                            Engine.ALFHEIM,
+                            null,
+                            null,
+                            null,
+                            engine,
+                            process,
+                            cachedLight,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            chunkLightingData,
+                            chunkLightReady);
                 }
             }
         } catch (final Throwable ignored) {
         }
-        return new LightProbe(Engine.VANILLA, null, null, null, null, null, null);
+        try {
+            final Class<?> provider = Class.forName("com.github.starlight.world.StarlightWorld");
+            if (provider.isInstance(world)) {
+                final Object worldLight =
+                        provider.getMethod("starlight$getLight").invoke(world);
+                if (worldLight != null) {
+                    final Method propagateChanges = worldLight.getClass().getMethod("propagateChanges");
+                    final Class<?> lightChunk = Class.forName("com.github.starlight.light.LightChunk");
+                    final Method isLightReady = lightChunk.getMethod("starlight$isLightReady");
+                    final Method getBlockLight = findLightReader(worldLight.getClass(), "getBlockLight");
+                    final Method getSkyLight = findLightReader(worldLight.getClass(), "getSkyLight");
+                    return new LightProbe(
+                            Engine.STARLIGHT,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            worldLight,
+                            propagateChanges,
+                            lightChunk,
+                            isLightReady,
+                            getBlockLight,
+                            getSkyLight,
+                            lightChunk,
+                            isLightReady);
+                }
+            }
+        } catch (final Throwable ignored) {
+        }
+        return new LightProbe(
+                Engine.VANILLA, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+    }
+
+    private static Method findLightReader(final Class<?> worldLightClass, final String name)
+            throws NoSuchMethodException {
+        for (final Method method : worldLightClass.getMethods()) {
+            if (method.getName().equals(name)
+                    && method.getParameterCount() == 4
+                    && method.getParameterTypes()[1] == int.class
+                    && method.getParameterTypes()[2] == int.class
+                    && method.getParameterTypes()[3] == int.class) {
+                return method;
+            }
+        }
+        throw new NoSuchMethodException(worldLightClass.getName() + "." + name);
     }
 
     public Engine engine() {
@@ -98,6 +214,8 @@ public final class LightProbe {
                         : "pulsar_chunk_future_then_global_pending";
             case ALFHEIM:
                 return "alfheim_process_light_updates";
+            case STARLIGHT:
+                return "starlight_propagate_changes_synchronous";
             case VANILLA:
                 return "vanilla_inline";
             default:
@@ -106,7 +224,14 @@ public final class LightProbe {
     }
 
     public String rawLightReaderName() {
-        return this.engine == Engine.ALFHEIM ? "alfheim_cached_light" : "world_stored_light";
+        switch (this.engine) {
+            case ALFHEIM:
+                return "alfheim_cached_light";
+            case STARLIGHT:
+                return "starlight_worldlight_light_arrays";
+            default:
+                return "world_stored_light";
+        }
     }
 
     public void requireUpdateBenchmarkSupport() {
@@ -117,6 +242,17 @@ public final class LightProbe {
         if (this.engine == Engine.ALFHEIM && this.alfheimCachedLight == null) {
             throw new IllegalStateException(
                     "this Alfheim build lacks the non-flushing light reader required by the update benchmark");
+        }
+        if (this.engine == Engine.ALFHEIM && this.chunkLightReady == null) {
+            throw new IllegalStateException("this Alfheim build lacks the per-chunk light initialization flag");
+        }
+        if (this.engine == Engine.STARLIGHT
+                && (this.starlightLightChunk == null
+                        || this.starlightIsLightReady == null
+                        || this.starlightGetBlockLight == null
+                        || this.starlightGetSkyLight == null)) {
+            throw new IllegalStateException(
+                    "this Starlight build lacks the light-readiness or non-flushing light reader required by the update benchmark");
         }
     }
 
@@ -166,6 +302,10 @@ public final class LightProbe {
                 // Deferred queue, normally flushed on reads: flush it all now.
                 this.alfheimProcess.invoke(this.alfheimEngine);
                 break;
+            case STARLIGHT:
+                // Starlight queues edits until this explicit synchronous propagation call.
+                this.starlightPropagateChanges.invoke(this.starlightWorldLight);
+                break;
             case VANILLA:
                 break;
         }
@@ -179,14 +319,91 @@ public final class LightProbe {
      * out-of-band correctness check.
      */
     public int readRawLight(final World world, final EnumSkyBlock lightType, final BlockPos position) throws Exception {
+        return readRawLight(world.getChunk(position), lightType, position);
+    }
+
+    /** Read light from an already-held chunk, without consulting a world or chunk provider. */
+    public int readRawLight(final Chunk chunk, final EnumSkyBlock lightType, final BlockPos position) throws Exception {
         if (this.engine == Engine.ALFHEIM) {
             if (this.alfheimCachedLight == null) {
                 throw new IllegalStateException("Alfheim does not expose non-flushing cached-light reads");
             }
-            final Number value = (Number) this.alfheimCachedLight.invoke(world.getChunk(position), lightType, position);
+            final Number value = (Number) this.alfheimCachedLight.invoke(chunk, lightType, position);
             return value.intValue() & 0xff;
         }
-        return world.getLightFor(lightType, position);
+        if (this.engine == Engine.STARLIGHT) {
+            return readStarlightLight(chunk, lightType, position);
+        }
+        return chunk.getLightFor(lightType, position) & 0xff;
+    }
+
+    /** Fast path for an audit that has already confirmed readiness for this retained chunk. */
+    int readRawLightFromReadyChunk(final Chunk chunk, final EnumSkyBlock lightType, final BlockPos position)
+            throws Exception {
+        if (this.engine == Engine.ALFHEIM) {
+            final Number value = (Number) this.alfheimCachedLight.invoke(chunk, lightType, position);
+            return value.intValue() & 0xff;
+        }
+        if (this.engine == Engine.STARLIGHT) {
+            return readStarlightLightValue(chunk, lightType, position);
+        }
+        return chunk.getLightFor(lightType, position) & 0xff;
+    }
+
+    /** Whether this engine says the supplied chunk's light data is ready to read. */
+    public boolean isChunkLightReady(final Chunk chunk) throws Exception {
+        return isChunkLightReadyObject(chunk);
+    }
+
+    boolean isChunkLightReadyObject(final Object chunk) throws Exception {
+        switch (this.engine) {
+            case VANILLA:
+                return chunk instanceof Chunk && ((Chunk) chunk).isLightPopulated();
+            case PULSAR:
+            case ALFHEIM:
+            case STARLIGHT:
+                return this.readinessChunkType != null
+                        && this.chunkLightReady != null
+                        && this.readinessChunkType.isInstance(chunk)
+                        && (Boolean) this.chunkLightReady.invoke(chunk);
+            default:
+                throw new IllegalStateException("unknown light engine " + this.engine);
+        }
+    }
+
+    String chunkLightReadinessName() {
+        return readinessName(this.engine.name().toLowerCase(java.util.Locale.ROOT));
+    }
+
+    static String readinessName(final String engineName) {
+        switch (engineName) {
+            case "vanilla":
+                return "chunk_is_light_populated";
+            case "pulsar":
+                return "pulsar_chunk_light_ready";
+            case "alfheim":
+                return "alfheim_light_initialized";
+            case "starlight":
+                return "starlight_chunk_light_ready";
+            default:
+                throw new IllegalArgumentException("unknown light engine " + engineName);
+        }
+    }
+
+    int readStarlightLight(final Object chunk, final EnumSkyBlock lightType, final BlockPos position) throws Exception {
+        if (!this.starlightLightChunk.isInstance(chunk) || !((Boolean) this.starlightIsLightReady.invoke(chunk))) {
+            throw new IllegalStateException("Starlight chunk is not light-ready at " + position);
+        }
+        return readStarlightLightValue(chunk, lightType, position);
+    }
+
+    private int readStarlightLightValue(final Object chunk, final EnumSkyBlock lightType, final BlockPos position)
+            throws Exception {
+        final Method reader = lightType == EnumSkyBlock.SKY ? this.starlightGetSkyLight : this.starlightGetBlockLight;
+        return ((Number) reader.invoke(
+                                this.starlightWorldLight, chunk, position.getX(), position.getY(), position.getZ()))
+                        .intValue()
+                & 0xff;
     }
 
     /** Total CPU nanos of all live threads whose name starts with {@code Pulsar-}. */

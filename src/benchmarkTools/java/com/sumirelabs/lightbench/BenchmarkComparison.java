@@ -30,7 +30,7 @@ final class BenchmarkComparison {
     private static final int SUPPORTED_SCHEMA_VERSION = 1;
     private static final int MAX_RENDERED_MISMATCH_VALUE = 240;
     private static final Set<String> KNOWN_ENGINE_MOD_IDS =
-            Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList("pulsar", "alfheim")));
+            Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList("pulsar", "alfheim", "starlight")));
     private static final Set<String> BUILTIN_RUNTIME_MOD_IDS =
             Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList("minecraft", "mcp")));
     private static final List<String> COMMON_STRICT_PATHS = Collections.unmodifiableList(Arrays.asList(
@@ -779,11 +779,14 @@ final class BenchmarkComparison {
         } else if ("pulsar".equals(engine)) {
             expectedBarrier = "pulsar_chunk_future_then_global_pending";
             expectedReader = "world_stored_light";
+        } else if ("starlight".equals(engine)) {
+            expectedBarrier = "starlight_propagate_changes_synchronous";
+            expectedReader = "starlight_worldlight_light_arrays";
         } else {
             throw invalid(
                     source,
                     "/benchmark/engine",
-                    "updates comparison supports only vanilla, Alfheim, and Pulsar completion adapters");
+                    "updates comparison supports only vanilla, Alfheim, Pulsar, and Starlight completion adapters");
         }
         requireStringValue(root, "/benchmark/completion_adapter", expectedBarrier, source);
         requireStringValue(root, "/benchmark/verification_reader", expectedReader, source);

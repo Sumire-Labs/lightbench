@@ -37,7 +37,7 @@ public final class TpsTest {
 
     private static final int LADDER_ABORT_AVG_MSPT = 250;
 
-    private static TpsTest active;
+    private static volatile TpsTest active;
     private static final ArrayDeque<int[]> queue = new ArrayDeque<>(); // {editsPerTick, seconds}
 
     private final ICommandSender sender;
@@ -54,12 +54,16 @@ public final class TpsTest {
     private int tickIndex;
     private long tickStart;
     private boolean armed; // skip the (partial) tick the run was started in
-    private final long cpuBefore;
+    private long cpuBefore;
     private long opsDone;
     // Slow engines can take seconds per tick, so a pure tick-count budget
     // would run for ages. Whatever comes first ends the run: the tick cap
     // or 3x the requested seconds of wall time.
     private long wallDeadline;
+    private volatile long measurementStarted;
+    private String startedAt = BenchmarkReport.nowUtc();
+    private int settlingTicks = 40;
+    private final boolean[] initialRoof;
 
     private TpsTest(
             final ICommandSender sender,
@@ -79,10 +83,17 @@ public final class TpsTest {
         this.size = size;
         this.tickNanos = new long[seconds * 20];
         this.cpuBefore = probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
+        this.initialRoof = TickBenchmarkReport.initialRoof(world, baseX, baseZ, size);
     }
 
     public static boolean isRunning() {
         return active != null || !queue.isEmpty();
+    }
+
+    /** Observer API: -1 outside the measured workload; safe from the render thread. */
+    public static int activeRate() {
+        final TpsTest current = active;
+        return current == null || current.measurementStarted == 0 ? -1 : current.editsPerTick;
     }
 
     /** Queue a single run. Platform prep happens synchronously here (untimed). */
@@ -152,7 +163,7 @@ public final class TpsTest {
     private static void startNext(final ICommandSender sender, final World world) throws Exception {
         final int[] next = queue.poll();
         if (next != null) {
-            start(sender, world, next[0], next[1], next[2], next[3], next[4], false);
+            start(sender, world, next[0], next[1], next[2], next[3], next[4], true);
         }
     }
 
@@ -179,6 +190,7 @@ public final class TpsTest {
             }
         }
         probe.drainLight();
+        TickBenchmarkReport.verifyFixture(world, probe, baseX, baseZ, size);
     }
 
     // ---- tick plumbing (called from Lightbench's ServerTickEvent handler) ----
@@ -199,7 +211,13 @@ public final class TpsTest {
     }
 
     private void tick() {
+        if (this.settlingTicks-- > 0) {
+            return;
+        }
         if (this.wallDeadline == 0) {
+            this.measurementStarted = this.tickStart;
+            this.startedAt = BenchmarkReport.nowUtc();
+            this.cpuBefore = this.probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
             this.wallDeadline = System.nanoTime() + this.tickNanos.length / 20L * 3_000_000_000L;
         }
         for (int i = 0; i < this.editsPerTick; ++i) {
@@ -219,6 +237,7 @@ public final class TpsTest {
     private void finish() {
         active = null;
         try {
+            final long measurementWall = System.nanoTime() - this.measurementStarted;
             final long drain = this.probe.drainLight();
             final long cpuAfter = this.cpuBefore >= 0 ? LightProbe.pulsarWorkerCpuNanos() : -1;
 
@@ -264,6 +283,23 @@ public final class TpsTest {
                         String.format(Locale.ROOT, " | pulsar worker cpu %.2fs", (cpuAfter - this.cpuBefore) * 1.0e-9));
             }
             say(this.sender, extra.toString());
+            var raw = TickBenchmarkReport.write(
+                    this.world,
+                    this.probe,
+                    "tps",
+                    this.startedAt,
+                    this.editsPerTick,
+                    this.tickNanos.length,
+                    Arrays.copyOf(this.tickNanos, this.tickIndex),
+                    this.opsDone,
+                    measurementWall,
+                    drain,
+                    cpuAfter < 0 ? -1 : cpuAfter - this.cpuBefore,
+                    this.baseX,
+                    this.baseZ,
+                    this.size,
+                    this.initialRoof);
+            say(this.sender, "raw result saved: " + raw.toAbsolutePath());
 
             if (avgMs > LADDER_ABORT_AVG_MSPT && !queue.isEmpty()) {
                 queue.clear();

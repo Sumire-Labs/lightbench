@@ -244,14 +244,15 @@ class BenchmarkComparisonTest {
         final Path vanilla = write(temporary.resolve("updates-vanilla.json"), updateResult("vanilla", 1_000_000L));
         final Path alfheim = write(temporary.resolve("updates-alfheim.json"), updateResult("alfheim", 700_000L));
         final Path pulsar = write(temporary.resolve("updates-pulsar.json"), updateResult("pulsar", 500_000L));
+        final Path starlight = write(temporary.resolve("updates-starlight.json"), updateResult("starlight", 600_000L));
 
         final BenchmarkComparison.Result comparison =
-                BenchmarkComparison.compare(Arrays.asList(vanilla, alfheim, pulsar), Collections.emptySet());
+                BenchmarkComparison.compare(Arrays.asList(vanilla, alfheim, pulsar, starlight), Collections.emptySet());
         final String markdown = comparison.renderMarkdown();
         final String csv = comparison.renderCsv();
 
-        assertEquals(3, comparison.runCount());
-        assertEquals(13, csv.lines().count());
+        assertEquals(4, comparison.runCount());
+        assertEquals(17, csv.lines().count());
         assertTrue(csv.startsWith("run,source_file,engine,started_at_utc,mode,seed,dimension_id,phase"));
         assertTrue(csv.contains("completion_p50_nanos"));
         assertTrue(csv.contains("\"sky_remove\""));
@@ -260,7 +261,23 @@ class BenchmarkComparisonTest {
         assertTrue(markdown.contains("### `sky_remove`"));
         assertTrue(markdown.contains("### `block_place`"));
         assertTrue(markdown.contains("Completion is the primary cross-engine metric"));
+        assertTrue(markdown.contains("starlight"));
         assertFalse(markdown.contains("NaN"));
+    }
+
+    @Test
+    void starlightUpdateAdapterMustMatchTheDetectedEngine(@TempDir final Path temporary) throws Exception {
+        final JsonObject corrupt = updateResult("starlight", 600_000L);
+        corrupt.getAsJsonObject("benchmark").addProperty("verification_reader", "world_stored_light");
+
+        final BenchmarkComparison.InvalidResultException exception = assertThrows(
+                BenchmarkComparison.InvalidResultException.class,
+                () -> BenchmarkComparison.compare(
+                        Arrays.asList(
+                                write(temporary.resolve("corrupt-starlight.json"), corrupt),
+                                write(temporary.resolve("valid-vanilla.json"), updateResult("vanilla", 1_000_000L))),
+                        Collections.emptySet()));
+        assertTrue(exception.getMessage().contains("starlight_worldlight_light_arrays"));
     }
 
     @Test
@@ -564,6 +581,9 @@ class BenchmarkComparisonTest {
         } else if ("alfheim".equals(engine)) {
             benchmark.addProperty("completion_adapter", "alfheim_process_light_updates");
             benchmark.addProperty("verification_reader", "alfheim_cached_light");
+        } else if ("starlight".equals(engine)) {
+            benchmark.addProperty("completion_adapter", "starlight_propagate_changes_synchronous");
+            benchmark.addProperty("verification_reader", "starlight_worldlight_light_arrays");
         } else {
             benchmark.addProperty("completion_adapter", "vanilla_inline");
             benchmark.addProperty("verification_reader", "world_stored_light");

@@ -13,15 +13,20 @@ Run either of these commands; they are equivalent:
 /lightbench gen
 ```
 
-The fixed `gen` plan is:
+The default `gen` scored-core plan is:
 
 - Warm up with a radius-50 region: 101×101, or 10,201 chunks.
 - Measure 36 separate radius-8 regions: 36×17×17, or 10,404 chunks.
+- Submit a two-chunk support halo around each core (105×105 warmup and 21×21 per measured region). Timed chunk counts include support; only the core is scored by the terrain/light audit.
 - Request at most five chunks at a time.
 - Wait for the installed light engine to finish after every batch.
 - Use chunk coordinates around −10,000 for warmup and +10,000 onward for measurement. These are chunk coordinates, not block coordinates.
 
 Before any chunk is requested, Lightbench checks every target region plus a one-chunk border using the provider's non-generating existence query. If even one of those chunks is loaded, saved, or waiting to be saved, the command stops without starting the benchmark. This prevents an accidentally reused world from producing artificially low disk-load results and keeps pre-existing neighboring chunks from changing 1.12.2 population behavior.
+
+The existence check includes the submitted support halo. Vanilla population needs east/south/southeast neighbors, so a requested square alone can leave its outer chunks unpopulated. The new `halo2-score-core-v1` protocol checks core and immediate-halo population/light readiness and writes an untimed per-core terrain/light SHA-256 audit through retained chunk references. Do not mix this protocol with historical generation results. Suppress rankings when terrain or light hashes differ across runs.
+
+For a shorter controlled run, `/lightbench gen 8 4 8` scores four radius-8 cores after a radius-8 warmup. The syntax is `gen [coreRadius] [regions] [warmupRadius]`.
 
 The most useful result is `gen test ... total-until-lit`. Batch and region percentiles show variance and stalls. For Pulsar, worker-thread CPU time is also reported as supplemental data; it can exceed wall time because multiple workers may run in parallel.
 
@@ -50,6 +55,14 @@ The primary metric is `completion_nanos`: wall time from immediately before `set
 The 200 samples in one phase share a JVM, world, chunk and measured position. They describe the distribution of this deliberately hot, local workload; they are not 200 independent benchmark runs and must not be treated as such for confidence claims. Use separate Minecraft restarts as the independent repetitions summarized by the comparator.
 
 `updates` measures logical-server block edits and lighting completion. It does not measure client rendering, frame rate, network latency, particles, neighbor notifications or arbitrary gameplay events. Its values are also specific to Minecraft 1.12.2 and this fixed plan; they must not be numerically compared with Starlight results from another Minecraft version, machine or benchmark implementation.
+
+Starlight-1.12 is supported through its synchronous propagation and direct stored-light APIs; verification rejects unready chunks. Only one supported lighting engine may be installed. The comparator rejects differing binaries under the same engine ID, so compare latest/release Pulsar separately or use an explicitly variant-keyed external report.
+
+## Tick workloads and raw validation
+
+`/lightbench tps sweep 5` runs 64, 128, 256, 512, 1024 and 2048 edits per tick. Each level rebuilds the same roof and waits 40 idle settling ticks before measurement, so earlier saturation cannot change a later level's initial state. `/lightbench spikes 2 10` runs two edits per 20 ticks for 200 measured ticks. Use a disposable low-floor Superflat world; preparation verifies empty air below the roof and direct sky at its exterior.
+
+Both modes now write raw integer-nanosecond tick JSON, wall-cap status, operation counts, the post-run completion drain, runtime/MOD provenance and independent roof replay/skylight checks. Incorrect light is retained with `roof_and_light_verified=false` and mismatch examples; it must be excluded from performance rankings. Tick work excludes server sleep and post-run validation. Optional observers can use `activeRate()` to measure workload-active client frames after settling; frame results remain separate from server MSPT.
 
 ## Bulk throughput benchmark
 

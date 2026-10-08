@@ -342,7 +342,7 @@ final class BenchmarkReport {
         return json;
     }
 
-    private static JsonObject environmentToJson(final World world) {
+    static JsonObject environmentToJson(final World world) {
         final JsonObject environment = new JsonObject();
         environment.addProperty("minecraft_version", ForgeVersion.mcVersion);
         environment.addProperty("forge_version", ForgeVersion.getVersion());
@@ -405,7 +405,7 @@ final class BenchmarkReport {
         return environment;
     }
 
-    private static JsonArray modsToJson() {
+    static JsonArray modsToJson() {
         final List<ModContainer> mods = new ArrayList<>(Loader.instance().getActiveModList());
         mods.sort(Comparator.comparing(ModContainer::getModId));
         final Path gameDirectory = Loader.instance()
@@ -665,7 +665,7 @@ final class BenchmarkReport {
                 || argument.startsWith("-Xloggc:");
     }
 
-    private static JsonObject distribution(final long[] values) {
+    static JsonObject distribution(final long[] values) {
         final JsonObject result = new JsonObject();
         if (values.length == 0) {
             return result;
@@ -721,7 +721,7 @@ final class BenchmarkReport {
 
     static final class Plan {
 
-        private final JsonObject json;
+        final JsonObject json;
 
         Plan(final JsonObject json) {
             this.json = json;
