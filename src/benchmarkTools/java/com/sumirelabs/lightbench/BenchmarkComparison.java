@@ -2430,7 +2430,9 @@ final class BenchmarkComparison {
                     .append(platform.get("size_x").getAsInt())
                     .append("x")
                     .append(platform.get("size_z").getAsInt())
-                    .append(" stone blocks at y=")
+                    .append(" ")
+                    .append(platform.get("block").getAsString())
+                    .append(" layer at y=")
                     .append(platform.get("top_y").getAsInt())
                     .append("\n- Warmup: ")
                     .append(plan.get("warmup_pairs").getAsInt())
@@ -2446,7 +2448,8 @@ final class BenchmarkComparison {
                     .append("## Engine summary\n");
 
             final Map<String, List<Run>> grouped = groupedRuns();
-            for (final String phaseName : UPDATE_PHASE_NAMES) {
+            for (final UpdatePhase referencePhase : reference.updatePhases) {
+                final String phaseName = referencePhase.name;
                 output.append("\n### `")
                         .append(phaseName)
                         .append("`\n\n")

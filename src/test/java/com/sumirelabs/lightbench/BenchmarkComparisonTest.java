@@ -391,6 +391,8 @@ class BenchmarkComparisonTest {
         assertEquals(5, result.renderCsv().lines().count());
         assertTrue(result.renderCsv().contains("\"block_place\""));
         assertFalse(result.renderCsv().contains("\"sky_remove\""));
+        assertTrue(result.renderMarkdown().contains("### `block_place`"));
+        assertFalse(result.renderMarkdown().contains("### `sky_remove`"));
     }
 
     @Test
