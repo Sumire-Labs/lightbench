@@ -71,7 +71,8 @@ public class CommandLightbench extends CommandBase {
     public String getUsage(final ICommandSender sender) {
         return "/lightbench gen [coreRadius] [regions] [warmupRadius]"
                 + " | /lightbench bulk [radius] [warmupRadius]"
-                + " | /lightbench updates"
+                + " | /lightbench updates [warmupPairs] [measuredPairs]"
+                + " | /lightbench blockupdates [warmupPairs] [measuredPairs]"
                 + " | /lightbench edits [size] [reps]"
                 + " | /lightbench tps <editsPerTick> [seconds] | /lightbench tps sweep [seconds]"
                 + " | /lightbench spikes [editsPerSec] [seconds]";
@@ -89,19 +90,23 @@ public class CommandLightbench extends CommandBase {
         final LightProbe probe = LightProbe.create(world);
 
         try {
-            if (args.length > 0 && "updates".equalsIgnoreCase(args[0])) {
-                if (args.length > 1) {
+            if (args.length > 0 && ("updates".equalsIgnoreCase(args[0]) || "blockupdates".equalsIgnoreCase(args[0]))) {
+                if (args.length > 3) {
                     throw new WrongUsageException(getUsage(sender));
                 }
                 if (TpsTest.isRunning() || SpikeTest.isRunning()) {
                     say(sender, "a tick-measured run is already in progress");
                     return;
                 }
+                final int warmupPairs = args.length > 1 ? parseInt(args[1], 0, 100000) : UpdateBenchmark.WARMUP_PAIRS;
+                final int measuredPairs =
+                        args.length > 2 ? parseInt(args[2], 1, 100000) : UpdateBenchmark.MEASURED_PAIRS;
                 say(
                         sender,
-                        "engine: " + probe.engine().name().toLowerCase(Locale.ROOT)
-                                + " | mode: updates | 20 warmup + 200 measured pairs per workload");
-                UpdateBenchmark.run(sender, world, probe);
+                        "engine: " + probe.engine().name().toLowerCase(Locale.ROOT) + " | mode: updates | "
+                                + warmupPairs + " warmup + " + measuredPairs + " measured pairs");
+                UpdateBenchmark.run(
+                        sender, world, probe, warmupPairs, measuredPairs, "blockupdates".equalsIgnoreCase(args[0]));
                 return;
             }
 

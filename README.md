@@ -58,11 +58,37 @@ The 200 samples in one phase share a JVM, world, chunk and measured position. Th
 
 Starlight-1.12 is supported through its synchronous propagation and direct stored-light APIs; verification rejects unready chunks. Only one supported lighting engine may be installed. The comparator rejects differing binaries under the same engine ID, so compare latest/release Pulsar separately or use an explicitly variant-keyed external report.
 
+### Longer warmup and an open-sky block-only profile
+
+`/lightbench updates [warmupPairs] [measuredPairs]` retains the original defaults
+of 20 warmup and 200 measured pairs, but accepts explicit bounded counts for
+JIT-stability studies. The raw plan records the actual counts. Compare only
+runs with the same counts; inspect drift within the measured sequence rather
+than assuming a short warmup is sufficient.
+
+`/lightbench blockupdates 5000 10000` measures only glowstone placement/removal
+on the same uniform low floor with no roof. The plan explicitly selects
+`block_only_open_sky` and disables the unused Sky workload description. This
+profile must not be combined with block timings taken underneath the roof.
+Both profiles perform additional independent full-volume light checks after
+measurement. A failed check produces no valid timing report.
+
+Vanilla's position-aware update barrier invokes normal public chunk maintenance
+(`Chunk.onTick(false)`, two passes through the loaded 5x5 neighborhood). It does
+not synthesize per-cell relighting to repair incorrect results. Generation uses
+its existing explicit scored-neighborhood finalization instead of a global
+loaded-chunk scan after every batch. The new update adapter is recorded as
+`vanilla_inline_then_chunk_ticks`; old `vanilla_inline` data remains readable.
+
 ## Tick workloads and raw validation
 
 `/lightbench tps sweep 5` runs 64, 128, 256, 512, 1024 and 2048 edits per tick. Each level rebuilds the same roof and waits 40 idle settling ticks before measurement, so earlier saturation cannot change a later level's initial state. `/lightbench spikes 2 10` runs two edits per 20 ticks for 200 measured ticks. Use a disposable low-floor Superflat world; preparation verifies empty air below the roof and direct sky at its exterior.
 
 Both modes now write raw integer-nanosecond tick JSON, wall-cap status, operation counts, the post-run completion drain, runtime/MOD provenance and independent roof replay/skylight checks. Incorrect light is retained with `roof_and_light_verified=false` and mismatch examples; it must be excluded from performance rankings. Tick work excludes server sleep and post-run validation. Optional observers can use `activeRate()` to measure workload-active client frames after settling; frame results remain separate from server MSPT.
+
+Slow TPS/spike runs may use up to 20 times the requested nominal duration to
+complete the same requested tick count. The raw report records this multiplier
+and whether the cap was reached. Exclude capped runs from equal-work rankings.
 
 ## Bulk throughput benchmark
 
@@ -82,7 +108,7 @@ The JSON contains:
 
 - The exact seed as a lossless string, dimension ID and provider, Lightbench version and benchmark plan.
 - For `gen` and `bulk`, integer-nanosecond totals and every raw chunk batch, including its region, size, first and last chunk, `provideChunk` time, completion-barrier time and wall time.
-- For `updates`, all 200 raw submission, barrier and completion timings for every phase, plus the per-sample correctness marker and the exact light probes used by the run.
+- For `updates`, all measured raw submission, barrier and completion timings for every phase, plus the per-sample correctness marker and the exact light probes used by the run.
 - Raw-derived nearest-rank p50, p95 and p99 summaries. The offline comparator recalculates them instead of trusting the recorded summaries.
 - Minecraft, Forge and MCP versions; Java VM, heap limit, GC and performance-related JVM arguments; OS, logical processor count and the platform-provided CPU identifier when available.
 - Integrated/dedicated server mode and server implementation class. Update results also record measurement-window GC deltas and Pulsar worker CPU time when available.
@@ -115,7 +141,7 @@ The comparator is built from a separate offline-tool source set and is not inclu
 
 `BenchmarkCompare` handles `gen`, `bulk` and `updates`; it does not aggregate TPS or spike reports and it groups runs by engine ID. Keep Pulsar latest and release builds as separate variants in a stage-keyed external aggregator. The `bulk` workload remains a separate legacy square-generation test: it has no v3 support-halo/core-parity audit, and no bulk measurements are part of the current comparison.
 
-Before writing either file, the comparator validates every result independently. For `gen` and `bulk`, it recalculates totals and percentiles from the raw batch and region samples. Audited generation runs must have one timestamp/engine/dimension-matched v3 sidecar; the comparator verifies engine readiness, scored coordinates, terrain/light hashes, and finalization counts/times against the main report. It compares all scored hashes across runs and refuses mixed legacy and audited protocols. For `updates`, it additionally verifies the fixed protocol, controlled-platform counts, engine-specific completion and light-reading adapters, phase order and positions, all 200 sample ordinals and correctness markers, each timing interval, and all three raw-derived timing distributions. It then requires exact agreement on the schema, benchmark mode and plan, seed, dimension, applicable preflight data, Lightbench and game versions, JVM and machine details, world and server settings, config fingerprint, phase layout, and every non-engine mod. A mismatch exits without creating a report and lists each condition that differed.
+Before writing either file, the comparator validates every result independently. For `gen` and `bulk`, it recalculates totals and percentiles from the raw batch and region samples. Audited generation runs must have one timestamp/engine/dimension-matched v3 sidecar; the comparator verifies engine readiness, scored coordinates, terrain/light hashes, and finalization counts/times against the main report. It compares all scored hashes across runs and refuses mixed legacy and audited protocols. For `updates`, it additionally verifies the fixed protocol, controlled-platform counts, engine-specific completion and light-reading adapters, phase order and positions, all declared sample ordinals and correctness markers, each timing interval, and all three raw-derived timing distributions. It then requires exact agreement on the schema, benchmark mode and plan, seed, dimension, applicable preflight data, Lightbench and game versions, JVM and machine details, world and server settings, config fingerprint, phase layout, and every non-engine mod. A mismatch exits without creating a report and lists each condition that differed.
 
 Measurement-window GC deltas and Pulsar worker CPU time are reported but are not compatibility conditions: they are observations that can legitimately vary between otherwise equivalent repetitions. If a run suffered GC or is an obvious outlier, retain and disclose it; collect more repetitions instead of silently deleting inconvenient samples.
 

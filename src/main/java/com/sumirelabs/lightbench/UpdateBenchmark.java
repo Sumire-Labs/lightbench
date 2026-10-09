@@ -41,6 +41,30 @@ final class UpdateBenchmark {
     private UpdateBenchmark() {}
 
     static void run(final ICommandSender sender, final World world, final LightProbe probe) throws Exception {
+        run(sender, world, probe, WARMUP_PAIRS, MEASURED_PAIRS);
+    }
+
+    static void run(
+            final ICommandSender sender,
+            final World world,
+            final LightProbe probe,
+            final int warmupPairs,
+            final int measuredPairs)
+            throws Exception {
+        run(sender, world, probe, warmupPairs, measuredPairs, false);
+    }
+
+    static void run(
+            final ICommandSender sender,
+            final World world,
+            final LightProbe probe,
+            final int warmupPairs,
+            final int measuredPairs,
+            final boolean blockOnly)
+            throws Exception {
+        if (warmupPairs < 0 || warmupPairs > 100000 || measuredPairs < 1 || measuredPairs > 100000) {
+            throw new IllegalArgumentException("update pair counts are outside supported bounds");
+        }
         requireUnambiguousEngineDetection(probe);
         probe.requireUpdateBenchmarkSupport();
         if (world.isRemote) {
@@ -53,7 +77,7 @@ final class UpdateBenchmark {
         say(
                 sender,
                 "updates preflight: loading a fixed 64x64 platform footprint and checking for uniform flat terrain");
-        final Setup setup = prepareControlledEnvironment(world, probe);
+        final Setup setup = prepareControlledEnvironment(world, probe, blockOnly);
         say(
                 sender,
                 String.format(
@@ -70,23 +94,23 @@ final class UpdateBenchmark {
         final BlockPos blockWarmup = new BlockPos(CENTER_X + WARMUP_OFFSET, setup.floorY + 1, CENTER_Z + WARMUP_OFFSET);
         final BlockPos blockMeasured = new BlockPos(CENTER_X, setup.floorY + 1, CENTER_Z);
 
-        say(sender, "updates warmup: 20 sky remove/place pairs and 20 glowstone place/remove pairs");
-        runSkyPairs(world, probe, skyWarmup, setup.floorY, WARMUP_PAIRS, null, null);
-        runBlockPairs(world, probe, blockWarmup, WARMUP_PAIRS, null, null);
+        say(sender, "updates warmup: " + warmupPairs + " pairs per workload");
+        if (!blockOnly) runSkyPairs(world, probe, skyWarmup, setup.floorY, warmupPairs, null, null);
+        runBlockPairs(world, probe, blockWarmup, warmupPairs, null, null);
         say(sender, "updates measurement: sky first, then glowstone; no console or file output until both finish");
 
-        final long[] skyRemoveSubmission = new long[MEASURED_PAIRS];
-        final long[] skyRemoveBarrier = new long[MEASURED_PAIRS];
-        final long[] skyRemoveCompletion = new long[MEASURED_PAIRS];
-        final long[] skyPlaceSubmission = new long[MEASURED_PAIRS];
-        final long[] skyPlaceBarrier = new long[MEASURED_PAIRS];
-        final long[] skyPlaceCompletion = new long[MEASURED_PAIRS];
-        final long[] blockPlaceSubmission = new long[MEASURED_PAIRS];
-        final long[] blockPlaceBarrier = new long[MEASURED_PAIRS];
-        final long[] blockPlaceCompletion = new long[MEASURED_PAIRS];
-        final long[] blockRemoveSubmission = new long[MEASURED_PAIRS];
-        final long[] blockRemoveBarrier = new long[MEASURED_PAIRS];
-        final long[] blockRemoveCompletion = new long[MEASURED_PAIRS];
+        final long[] skyRemoveSubmission = new long[measuredPairs];
+        final long[] skyRemoveBarrier = new long[measuredPairs];
+        final long[] skyRemoveCompletion = new long[measuredPairs];
+        final long[] skyPlaceSubmission = new long[measuredPairs];
+        final long[] skyPlaceBarrier = new long[measuredPairs];
+        final long[] skyPlaceCompletion = new long[measuredPairs];
+        final long[] blockPlaceSubmission = new long[measuredPairs];
+        final long[] blockPlaceBarrier = new long[measuredPairs];
+        final long[] blockPlaceCompletion = new long[measuredPairs];
+        final long[] blockRemoveSubmission = new long[measuredPairs];
+        final long[] blockRemoveBarrier = new long[measuredPairs];
+        final long[] blockRemoveCompletion = new long[measuredPairs];
         final SampleColumns skyRemoveSamples =
                 new SampleColumns(skyRemoveSubmission, skyRemoveBarrier, skyRemoveCompletion);
         final SampleColumns skyPlaceSamples =
@@ -99,34 +123,42 @@ final class UpdateBenchmark {
         final String startedAtUtc = BenchmarkReport.nowUtc();
         final long cpuBefore = probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
         final GcSnapshot gcBefore = GcSnapshot.capture();
-        runSkyPairs(world, probe, skyMeasured, setup.floorY, MEASURED_PAIRS, skyRemoveSamples, skyPlaceSamples);
-        runBlockPairs(world, probe, blockMeasured, MEASURED_PAIRS, blockPlaceSamples, blockRemoveSamples);
+        if (!blockOnly)
+            runSkyPairs(world, probe, skyMeasured, setup.floorY, measuredPairs, skyRemoveSamples, skyPlaceSamples);
+        runBlockPairs(world, probe, blockMeasured, measuredPairs, blockPlaceSamples, blockRemoveSamples);
 
         final GcSnapshot gcAfter = GcSnapshot.capture();
         final long cpuAfter = probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
         final long workerCpuNanos = cpuBefore >= 0 && cpuAfter >= 0 ? cpuAfter - cpuBefore : -1;
 
+        // A sparse column probe can miss stale light near the roof boundary.
+        // These complete independent volume checks are outside every latency sample.
+        if (blockOnly) verifyOpenSkyBlockVolumes(world, probe, blockMeasured);
+        else verifyFinalVolumes(world, probe, skyMeasured, blockMeasured, setup.floorY);
+
         final List<UpdatePhaseResult> phases = new ArrayList<>(4);
-        phases.add(new UpdatePhaseResult(
-                "sky_remove",
-                "sky",
-                "remove",
-                skyMeasured.getX(),
-                skyMeasured.getY(),
-                skyMeasured.getZ(),
-                skyRemoveSubmission,
-                skyRemoveBarrier,
-                skyRemoveCompletion));
-        phases.add(new UpdatePhaseResult(
-                "sky_place",
-                "sky",
-                "place",
-                skyMeasured.getX(),
-                skyMeasured.getY(),
-                skyMeasured.getZ(),
-                skyPlaceSubmission,
-                skyPlaceBarrier,
-                skyPlaceCompletion));
+        if (!blockOnly)
+            phases.add(new UpdatePhaseResult(
+                    "sky_remove",
+                    "sky",
+                    "remove",
+                    skyMeasured.getX(),
+                    skyMeasured.getY(),
+                    skyMeasured.getZ(),
+                    skyRemoveSubmission,
+                    skyRemoveBarrier,
+                    skyRemoveCompletion));
+        if (!blockOnly)
+            phases.add(new UpdatePhaseResult(
+                    "sky_place",
+                    "sky",
+                    "place",
+                    skyMeasured.getX(),
+                    skyMeasured.getY(),
+                    skyMeasured.getZ(),
+                    skyPlaceSubmission,
+                    skyPlaceBarrier,
+                    skyPlaceCompletion));
         phases.add(new UpdatePhaseResult(
                 "block_place",
                 "block",
@@ -161,7 +193,13 @@ final class UpdateBenchmark {
         }
 
         final JsonObject preflight = createPreflight(setup);
-        final BenchmarkReport.Plan plan = createPlan(setup, skyWarmup, skyMeasured, blockWarmup, blockMeasured);
+        final BenchmarkReport.Plan plan =
+                createPlan(setup, skyWarmup, skyMeasured, blockWarmup, blockMeasured, warmupPairs, measuredPairs);
+        if (blockOnly) {
+            plan.json.addProperty("workload_selection", "block_only_open_sky");
+            plan.json.getAsJsonObject("platform").addProperty("block", "minecraft:air");
+            plan.json.getAsJsonArray("workloads").get(0).getAsJsonObject().addProperty("executed", false);
+        }
         final long gcCollectionsDelta =
                 gcBefore.available && gcAfter.available ? gcAfter.collectionCount - gcBefore.collectionCount : -1;
         final long gcTimeMillisDelta = gcBefore.available && gcAfter.available
@@ -210,6 +248,11 @@ final class UpdateBenchmark {
     }
 
     private static Setup prepareControlledEnvironment(final World world, final LightProbe probe) throws Exception {
+        return prepareControlledEnvironment(world, probe, false);
+    }
+
+    private static Setup prepareControlledEnvironment(
+            final World world, final LightProbe probe, final boolean blockOnly) throws Exception {
         final int baseX = CENTER_X - PLATFORM_SIZE / 2;
         final int baseZ = CENTER_Z - PLATFORM_SIZE / 2;
         final int maximumX = baseX + PLATFORM_SIZE - 1;
@@ -246,6 +289,7 @@ final class UpdateBenchmark {
 
         long checkedAirBlocks = 0;
         final IBlockState stone = Blocks.STONE.getDefaultState();
+        final IBlockState platformState = blockOnly ? Blocks.AIR.getDefaultState() : stone;
         for (int x = baseX; x <= maximumX; ++x) {
             for (int z = baseZ; z <= maximumZ; ++z) {
                 final BlockPos floorPos = new BlockPos(x, floorY, z);
@@ -274,8 +318,8 @@ final class UpdateBenchmark {
         for (int x = baseX; x <= maximumX; ++x) {
             for (int z = baseZ; z <= maximumZ; ++z) {
                 final BlockPos platformPos = new BlockPos(x, PLATFORM_Y, z);
-                if (!stone.equals(world.getBlockState(platformPos))) {
-                    if (!world.setBlockState(platformPos, stone, UPDATE_FLAGS)) {
+                if (!platformState.equals(world.getBlockState(platformPos))) {
+                    if (!world.setBlockState(platformPos, platformState, UPDATE_FLAGS)) {
                         throw new IllegalStateException("could not build the test platform at " + format(platformPos));
                     }
                 }
@@ -292,10 +336,16 @@ final class UpdateBenchmark {
         // at each benchmark column after the final roof exists. This is outside
         // every timed interval and gives all engines the same reachable,
         // correctness-checked closed baseline.
-        normalizeSkyBaseline(world, probe, measured);
-        normalizeSkyBaseline(world, probe, warmup);
-        verifySkyColumn(world, probe, measured, floorY, false);
-        verifySkyColumn(world, probe, warmup, floorY, false);
+        if (!blockOnly) normalizeSkyBaseline(world, probe, measured);
+        if (!blockOnly) normalizeSkyBaseline(world, probe, warmup);
+        if (!blockOnly) verifySkyColumn(world, probe, measured, floorY, false);
+        if (!blockOnly) verifySkyColumn(world, probe, warmup, floorY, false);
+        if (!blockOnly) verifySkyVolume(world, probe, measured, floorY, false);
+        else {
+            final BlockPos blockAt = new BlockPos(CENTER_X, floorY + 1, CENTER_Z);
+            verifyBlockVolume(world, probe, blockAt, false);
+            verifyDirectSkyVolume(world, probe, blockAt, false);
+        }
 
         final ResourceLocation floorName = Block.REGISTRY.getNameForObject(floorState.getBlock());
         final String floorBlock =
@@ -474,7 +524,78 @@ final class UpdateBenchmark {
         preflight.addProperty("floor_meta", setup.floorMeta);
         preflight.addProperty("platform_normalized", true);
         preflight.addProperty("initial_light_verified", true);
+        preflight.addProperty("post_measurement_volume_verified", true);
         return preflight;
+    }
+
+    private static void verifyFinalVolumes(
+            final World world, final LightProbe probe, final BlockPos skyAt, final BlockPos blockAt, final int floorY)
+            throws Exception {
+        performEdit(world, probe, skyAt, Blocks.AIR.getDefaultState());
+        verifySkyVolume(world, probe, skyAt, floorY, true);
+        performEdit(world, probe, skyAt, Blocks.STONE.getDefaultState());
+        verifySkyVolume(world, probe, skyAt, floorY, false);
+        performEdit(world, probe, blockAt, Blocks.GLOWSTONE.getDefaultState());
+        verifyBlockVolume(world, probe, blockAt, true);
+        performEdit(world, probe, blockAt, Blocks.AIR.getDefaultState());
+        verifyBlockVolume(world, probe, blockAt, false);
+    }
+
+    private static void verifySkyVolume(
+            final World world, final LightProbe probe, final BlockPos at, final int floorY, final boolean open)
+            throws Exception {
+        final int baseX = CENTER_X - PLATFORM_SIZE / 2, baseZ = CENTER_Z - PLATFORM_SIZE / 2;
+        for (int y : new int[] {floorY + 1, (floorY + PLATFORM_Y) / 2, PLATFORM_Y - 1}) {
+            for (int z = 0; z < PLATFORM_SIZE; z++)
+                for (int x = 0; x < PLATFORM_SIZE; x++) {
+                    final BlockPos pos = new BlockPos(baseX + x, y, baseZ + z);
+                    requireLight(
+                            world,
+                            probe,
+                            EnumSkyBlock.SKY,
+                            pos,
+                            expectedSkyValue(x, z, at.getX() - baseX, at.getZ() - baseZ, open));
+                    requireLight(world, probe, EnumSkyBlock.BLOCK, pos, 0);
+                }
+        }
+    }
+
+    static int expectedSkyValue(int x, int z, int holeX, int holeZ, boolean open) {
+        int distance = Math.min(Math.min(x + 1, PLATFORM_SIZE - x), Math.min(z + 1, PLATFORM_SIZE - z));
+        if (open) distance = Math.min(distance, Math.abs(x - holeX) + Math.abs(z - holeZ));
+        return Math.max(0, 15 - distance);
+    }
+
+    private static void verifyOpenSkyBlockVolumes(World world, LightProbe probe, BlockPos at) throws Exception {
+        performEdit(world, probe, at, Blocks.GLOWSTONE.getDefaultState());
+        verifyBlockVolume(world, probe, at, true);
+        verifyDirectSkyVolume(world, probe, at, true);
+        performEdit(world, probe, at, Blocks.AIR.getDefaultState());
+        verifyBlockVolume(world, probe, at, false);
+        verifyDirectSkyVolume(world, probe, at, false);
+    }
+
+    private static void verifyDirectSkyVolume(World world, LightProbe probe, BlockPos at, boolean emitting)
+            throws Exception {
+        for (int y = 0; y < 16; y++)
+            for (int z = -15; z <= 15; z++)
+                for (int x = -15; x <= 15; x++)
+                    requireLight(
+                            world,
+                            probe,
+                            EnumSkyBlock.SKY,
+                            at.add(x, y, z),
+                            emitting && x == 0 && y == 0 && z == 0 ? 0 : 15);
+    }
+
+    private static void verifyBlockVolume(
+            final World world, final LightProbe probe, final BlockPos at, final boolean emitting) throws Exception {
+        for (int y = 0; y < 16; y++)
+            for (int z = -15; z <= 15; z++)
+                for (int x = -15; x <= 15; x++) {
+                    final int expected = emitting ? Math.max(0, 15 - Math.abs(x) - Math.abs(z) - y) : 0;
+                    requireLight(world, probe, EnumSkyBlock.BLOCK, at.add(x, y, z), expected);
+                }
     }
 
     private static BenchmarkReport.Plan createPlan(
@@ -482,7 +603,9 @@ final class UpdateBenchmark {
             final BlockPos skyWarmup,
             final BlockPos skyMeasured,
             final BlockPos blockWarmup,
-            final BlockPos blockMeasured) {
+            final BlockPos blockMeasured,
+            final int warmupPairs,
+            final int measuredPairs) {
         final JsonObject plan = new JsonObject();
         plan.addProperty("coordinate_unit", "block");
         plan.addProperty("logical_side", "server");
@@ -493,8 +616,8 @@ final class UpdateBenchmark {
         plan.addProperty("barrier_interval", "engine_specific_completion_wait");
         plan.addProperty("completion_barrier", "after_each_edit");
         plan.addProperty("update_flags", UPDATE_FLAGS);
-        plan.addProperty("warmup_pairs", WARMUP_PAIRS);
-        plan.addProperty("measured_pairs", MEASURED_PAIRS);
+        plan.addProperty("warmup_pairs", warmupPairs);
+        plan.addProperty("measured_pairs", measuredPairs);
         plan.addProperty("same_position_each_sample", true);
         plan.addProperty("validation", "after_each_completion_outside_timed_interval");
 

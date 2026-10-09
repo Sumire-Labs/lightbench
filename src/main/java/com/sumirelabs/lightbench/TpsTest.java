@@ -58,7 +58,7 @@ public final class TpsTest {
     private long opsDone;
     // Slow engines can take seconds per tick, so a pure tick-count budget
     // would run for ages. Whatever comes first ends the run: the tick cap
-    // or 3x the requested seconds of wall time.
+    // or 20x the requested seconds of wall time.
     private long wallDeadline;
     private volatile long measurementStarted;
     private String startedAt = BenchmarkReport.nowUtc();
@@ -84,6 +84,11 @@ public final class TpsTest {
         this.tickNanos = new long[seconds * 20];
         this.cpuBefore = probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
         this.initialRoof = TickBenchmarkReport.initialRoof(world, baseX, baseZ, size);
+    }
+
+    public static boolean isMeasuring() {
+        final TpsTest test = active;
+        return test != null && test.measurementStarted != 0L;
     }
 
     public static boolean isRunning() {
@@ -189,7 +194,7 @@ public final class TpsTest {
                 }
             }
         }
-        probe.drainLight();
+        probe.drainLight(new BlockPos(baseX + size / 2, 254, baseZ + size / 2));
         TickBenchmarkReport.verifyFixture(world, probe, baseX, baseZ, size);
     }
 
@@ -218,7 +223,8 @@ public final class TpsTest {
             this.measurementStarted = this.tickStart;
             this.startedAt = BenchmarkReport.nowUtc();
             this.cpuBefore = this.probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
-            this.wallDeadline = System.nanoTime() + this.tickNanos.length / 20L * 3_000_000_000L;
+            this.wallDeadline = System.nanoTime()
+                    + this.tickNanos.length / 20L * TickBenchmarkReport.WALL_TIME_LIMIT_MULTIPLIER * 1_000_000_000L;
         }
         for (int i = 0; i < this.editsPerTick; ++i) {
             final int x = this.baseX + 4 + this.rng.nextInt(this.size - 8);
@@ -238,7 +244,8 @@ public final class TpsTest {
         active = null;
         try {
             final long measurementWall = System.nanoTime() - this.measurementStarted;
-            final long drain = this.probe.drainLight();
+            final long drain =
+                    this.probe.drainLight(new BlockPos(this.baseX + this.size / 2, 254, this.baseZ + this.size / 2));
             final long cpuAfter = this.cpuBefore >= 0 ? LightProbe.pulsarWorkerCpuNanos() : -1;
 
             if (this.tickIndex < this.tickNanos.length) {

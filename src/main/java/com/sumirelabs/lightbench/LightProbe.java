@@ -8,6 +8,7 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.EnumSkyBlock;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.gen.ChunkProviderServer;
 
 /**
  * Engine detection + the minimal per-engine adapters, all via reflection so
@@ -23,6 +24,7 @@ public final class LightProbe {
     }
 
     private final Engine engine;
+    private World vanillaWorld;
     private final Object pulsarManager; // com.sumirelabs.pulsar.light.WorldLightManager
     private final BooleanMethodPoller pulsarHasUpdates;
     private final Method pulsarAwaitPendingWork;
@@ -73,7 +75,9 @@ public final class LightProbe {
     }
 
     public static LightProbe create(final World world) {
-        return createForWorld(world);
+        final LightProbe probe = createForWorld(world);
+        if (probe.engine == Engine.VANILLA) probe.vanillaWorld = world;
+        return probe;
     }
 
     static LightProbe createForWorld(final Object world) {
@@ -218,7 +222,7 @@ public final class LightProbe {
             case STARLIGHT:
                 return "starlight_propagate_changes_synchronous";
             case VANILLA:
-                return "vanilla_inline";
+                return "vanilla_inline_then_chunk_ticks";
             default:
                 throw new IllegalStateException("unknown light engine " + this.engine);
         }
@@ -259,7 +263,7 @@ public final class LightProbe {
 
     /**
      * Block until the engine has fully lit everything generated so far.
-     * Returns the wall nanos spent draining. Vanilla lights inline → 0.
+     * Returns the wall nanos spent draining, including Vanilla's deferred sky-gap maintenance.
      */
     public long drainLight() throws Exception {
         return drainLight(null);
@@ -273,7 +277,13 @@ public final class LightProbe {
      */
     public long drainLight(final BlockPos affectedPosition) throws Exception {
         if (this.engine == Engine.VANILLA) {
-            return 0;
+            // Generation has its own explicit, scored-neighborhood finalization.
+            // Scanning every loaded chunk after each generation batch would add
+            // unrelated quadratic harness work to Vanilla's timing.
+            if (this.vanillaWorld == null || affectedPosition == null) return 0;
+            final long start = System.nanoTime();
+            drainVanillaSkyGaps(affectedPosition);
+            return System.nanoTime() - start;
         }
         final long start = System.nanoTime();
         switch (this.engine) {
@@ -311,6 +321,24 @@ public final class LightProbe {
                 break;
         }
         return System.nanoTime() - start;
+    }
+
+    /** Use normal public chunk maintenance, never synthetic per-cell relighting. */
+    private void drainVanillaSkyGaps(final BlockPos affectedPosition) {
+        if (!(this.vanillaWorld.getChunkProvider() instanceof ChunkProviderServer)) return;
+        final ChunkProviderServer provider = (ChunkProviderServer) this.vanillaWorld.getChunkProvider();
+        for (int pass = 0; pass < 2; pass++) {
+            if (affectedPosition == null) {
+                for (final Chunk chunk : new java.util.ArrayList<>(provider.getLoadedChunks())) chunk.onTick(false);
+            } else {
+                final int cx = affectedPosition.getX() >> 4, cz = affectedPosition.getZ() >> 4;
+                for (int dz = -2; dz <= 2; dz++)
+                    for (int dx = -2; dx <= 2; dx++) {
+                        final Chunk chunk = provider.getLoadedChunk(cx + dx, cz + dz);
+                        if (chunk != null) chunk.onTick(false);
+                    }
+            }
+        }
     }
 
     /**

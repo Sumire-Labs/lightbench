@@ -319,7 +319,8 @@ final class BenchmarkComparison {
                     source,
                     plan.phases.get(index),
                     plan.measuredPairs,
-                    engine));
+                    engine,
+                    requiredString(root, "/benchmark/completion_adapter", source)));
         }
 
         return new Run(
@@ -942,6 +943,10 @@ final class BenchmarkComparison {
 
     private static UpdatePlan validateUpdatePlan(final JsonObject plan, final Path source)
             throws InvalidResultException {
+        final boolean blockOnly = "block_only_open_sky".equals(optionalString(plan, "workload_selection"));
+        if (plan.has("workload_selection") && !blockOnly) {
+            throw invalid(source, "/benchmark/plan/workload_selection", "unsupported update workload selection");
+        }
         requireStringValue(plan, "/benchmark/plan/coordinate_unit", "block", source);
         requireStringValue(plan, "/benchmark/plan/logical_side", "server", source);
         requireStringValue(
@@ -953,10 +958,13 @@ final class BenchmarkComparison {
         requireStringValue(plan, "/benchmark/plan/barrier_interval", "engine_specific_completion_wait", source);
         requireStringValue(plan, "/benchmark/plan/completion_barrier", "after_each_edit", source);
         requireIntValue(plan, "/benchmark/plan/update_flags", 16, source);
-        requireIntValue(plan, "/benchmark/plan/warmup_pairs", 20, source);
+        final int warmupPairs = requiredInt(plan, "/benchmark/plan/warmup_pairs", source);
+        if (warmupPairs < 0 || warmupPairs > 100000) {
+            throw invalid(source, "/benchmark/plan/warmup_pairs", "must be between 0 and 100000");
+        }
         final int measuredPairs = requiredInt(plan, "/benchmark/plan/measured_pairs", source);
-        if (measuredPairs != 200) {
-            throw invalid(source, "/benchmark/plan/measured_pairs", "must be 200 for the supported update protocol");
+        if (measuredPairs < 1 || measuredPairs > 100000) {
+            throw invalid(source, "/benchmark/plan/measured_pairs", "must be between 1 and 100000");
         }
         requireBooleanValue(plan, "/benchmark/plan/same_position_each_sample", true, source);
         requireStringValue(plan, "/benchmark/plan/validation", "after_each_completion_outside_timed_interval", source);
@@ -977,7 +985,8 @@ final class BenchmarkComparison {
         if (topY != 254) {
             throw invalid(source, "/benchmark/plan/platform/top_y", "must be 254");
         }
-        requireStringValue(platform, "/benchmark/plan/platform/block", "minecraft:stone", source);
+        requireStringValue(
+                platform, "/benchmark/plan/platform/block", blockOnly ? "minecraft:air" : "minecraft:stone", source);
         final int chunkHalo = nonNegativeInt(platform, "/benchmark/plan/platform/loaded_chunk_halo", source);
         if (chunkHalo != 1) {
             throw invalid(source, "/benchmark/plan/platform/loaded_chunk_halo", "must be one chunk");
@@ -1020,6 +1029,7 @@ final class BenchmarkComparison {
         }
         final JsonObject sky = requiredObject(workloads.get(0), "/benchmark/plan/workloads/0", source);
         final JsonObject block = requiredObject(workloads.get(1), "/benchmark/plan/workloads/1", source);
+        if (blockOnly) requireBooleanValue(sky, "/benchmark/plan/workloads/0/executed", false, source);
 
         requireStringValue(sky, "/benchmark/plan/workloads/0/light_type", "sky", source);
         requireStringValue(sky, "/benchmark/plan/workloads/0/baseline_block", "minecraft:stone", source);
@@ -1125,11 +1135,15 @@ final class BenchmarkComparison {
                 new int[] {0, 0, 0},
                 source);
 
-        final List<UpdatePhaseSpec> phases = Arrays.asList(
-                new UpdatePhaseSpec("sky_remove", "sky", "remove", skyMeasured),
-                new UpdatePhaseSpec("sky_place", "sky", "place", skyMeasured),
-                new UpdatePhaseSpec("block_place", "block", "place", blockMeasured),
-                new UpdatePhaseSpec("block_remove", "block", "remove", blockMeasured));
+        final List<UpdatePhaseSpec> phases = blockOnly
+                ? Arrays.asList(
+                        new UpdatePhaseSpec("block_place", "block", "place", blockMeasured),
+                        new UpdatePhaseSpec("block_remove", "block", "remove", blockMeasured))
+                : Arrays.asList(
+                        new UpdatePhaseSpec("sky_remove", "sky", "remove", skyMeasured),
+                        new UpdatePhaseSpec("sky_place", "sky", "place", skyMeasured),
+                        new UpdatePhaseSpec("block_place", "block", "place", blockMeasured),
+                        new UpdatePhaseSpec("block_remove", "block", "remove", blockMeasured));
         return new UpdatePlan(
                 measuredPairs,
                 baseX,
@@ -1266,7 +1280,10 @@ final class BenchmarkComparison {
         final String expectedBarrier;
         final String expectedReader;
         if ("vanilla".equals(engine)) {
-            expectedBarrier = "vanilla_inline";
+            final String adapter = requiredString(root, "/benchmark/completion_adapter", source);
+            expectedBarrier = "vanilla_inline_then_chunk_ticks".equals(adapter)
+                    ? "vanilla_inline_then_chunk_ticks"
+                    : "vanilla_inline";
             expectedReader = "world_stored_light";
         } else if ("alfheim".equals(engine)) {
             expectedBarrier = "alfheim_process_light_updates";
@@ -1293,7 +1310,8 @@ final class BenchmarkComparison {
             final Path source,
             final UpdatePhaseSpec expected,
             final int measuredPairs,
-            final String engine)
+            final String engine,
+            final String completionAdapter)
             throws InvalidResultException {
         requireStringValue(phase, path + "/name", expected.name, source);
         requireStringValue(phase, path + "/light_type", expected.lightType, source);
@@ -1332,7 +1350,7 @@ final class BenchmarkComparison {
                 throw invalid(
                         source, samplePath + "/completion_nanos", "is less than submission_nanos + barrier_nanos");
             }
-            if ("vanilla".equals(engine) && barrierNanos[index] != 0) {
+            if ("vanilla".equals(engine) && "vanilla_inline".equals(completionAdapter) && barrierNanos[index] != 0) {
                 throw invalid(source, samplePath + "/barrier_nanos", "must be zero for the vanilla_inline adapter");
             }
             if (!requiredBoolean(sample, samplePath + "/light_verified", source)) {

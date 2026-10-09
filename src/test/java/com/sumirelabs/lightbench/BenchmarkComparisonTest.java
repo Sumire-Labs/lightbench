@@ -373,6 +373,41 @@ class BenchmarkComparisonTest {
     }
 
     @Test
+    void extendedWarmupAndBlockOnlyProfilesRemainStrictlyComparable(@TempDir final Path temporary) throws Exception {
+        final java.util.List<Path> paths = new java.util.ArrayList<>();
+        for (String engine : new String[] {"vanilla", "pulsar"}) {
+            final JsonObject root = updateResult(engine, 1_000_000L);
+            final JsonObject benchmark = root.getAsJsonObject("benchmark");
+            final JsonObject plan = benchmark.getAsJsonObject("plan");
+            plan.addProperty("warmup_pairs", 2000);
+            plan.addProperty("workload_selection", "block_only_open_sky");
+            plan.getAsJsonObject("platform").addProperty("block", "minecraft:air");
+            plan.getAsJsonArray("workloads").get(0).getAsJsonObject().addProperty("executed", false);
+            benchmark.getAsJsonArray("phases").remove(0);
+            benchmark.getAsJsonArray("phases").remove(0);
+            paths.add(write(temporary.resolve(engine + ".json"), root));
+        }
+        final BenchmarkComparison.Result result = BenchmarkComparison.compare(paths, Collections.emptySet());
+        assertEquals(5, result.renderCsv().lines().count());
+        assertTrue(result.renderCsv().contains("\"block_place\""));
+        assertFalse(result.renderCsv().contains("\"sky_remove\""));
+    }
+
+    @Test
+    void declaredVariableSampleCountMustStillMatchActualSamples(@TempDir final Path temporary) throws Exception {
+        final JsonObject corrupt = updateResult("pulsar", 1_000_000L);
+        corrupt.getAsJsonObject("benchmark").getAsJsonObject("plan").addProperty("measured_pairs", 199);
+        final BenchmarkComparison.InvalidResultException failure = assertThrows(
+                BenchmarkComparison.InvalidResultException.class,
+                () -> BenchmarkComparison.compare(
+                        Arrays.asList(
+                                write(temporary.resolve("corrupt.json"), corrupt),
+                                write(temporary.resolve("valid.json"), updateResult("vanilla", 1_000_000L))),
+                        Collections.emptySet()));
+        assertTrue(failure.getMessage().contains("sample_count"));
+    }
+
+    @Test
     void updateSummaryIsRecalculatedFromRawSamples(@TempDir final Path temporary) throws Exception {
         final JsonObject corrupt = updateResult("vanilla", 1_000_000L);
         updatePhase(corrupt, 0).getAsJsonObject("completion_summary_nanos").addProperty("p95", 1);

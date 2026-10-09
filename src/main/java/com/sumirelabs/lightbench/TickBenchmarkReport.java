@@ -15,6 +15,8 @@ import net.minecraft.world.World;
 
 /** Raw tick measurements with independent roof replay and post-drain skylight checks. */
 final class TickBenchmarkReport {
+    static final int WALL_TIME_LIMIT_MULTIPLIER = 20;
+
     private TickBenchmarkReport() {}
 
     static void verifyFixture(World world, LightProbe probe, int baseX, int baseZ, int size) throws Exception {
@@ -35,6 +37,20 @@ final class TickBenchmarkReport {
                             || !world.canSeeSky(pos)
                             || probe.readRawLight(world, EnumSkyBlock.SKY, pos) != 15) {
                         throw new IllegalStateException("Tick fixture requires direct-sky exterior air at " + pos);
+                    }
+                }
+            }
+        final boolean[] roof = initialRoof(world, baseX, baseZ, size);
+        final int[] expected = skyBelow(roof, size);
+        for (int z = 0; z < size; z++)
+            for (int x = 0; x < size; x++) {
+                for (int y : new int[] {4, 128, 253, 254}) {
+                    pos.setPos(baseX + x, y, baseZ + z);
+                    final int expectedAt = y == 254 ? roof[x + z * size] ? 0 : 15 : expected[x + z * size];
+                    final int actual = probe.readRawLight(world, EnumSkyBlock.SKY, pos);
+                    if (actual != expectedAt || probe.readRawLight(world, EnumSkyBlock.BLOCK, pos) != 0) {
+                        throw new IllegalStateException("Initial tick-fixture lighting mismatch at " + pos
+                                + ": expected sky " + expectedAt + ", got " + actual);
                     }
                 }
             }
@@ -171,6 +187,8 @@ final class TickBenchmarkReport {
         benchmark.addProperty("pre_measurement_idle_settling_ticks", 40);
         benchmark.addProperty("measured_ticks", ticks.length);
         benchmark.addProperty("wall_capped", ticks.length != requestedTicks);
+        benchmark.addProperty("initial_fixture_light_verified", true);
+        benchmark.addProperty("wall_time_limit_multiplier", WALL_TIME_LIMIT_MULTIPLIER);
         benchmark.addProperty("edits", edits);
         benchmark.addProperty("measurement_wall_nanos", wallNanos);
         benchmark.addProperty("post_run_drain_nanos", drainNanos);

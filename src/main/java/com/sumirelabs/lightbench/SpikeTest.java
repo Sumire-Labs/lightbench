@@ -59,7 +59,7 @@ public final class SpikeTest {
     private long opsDone;
     private long cpuBefore;
     // Same guard as TpsTest: whatever comes first ends the run — the tick
-    // cap or 3x the requested seconds of wall time.
+    // cap or 20x the requested seconds of wall time.
     private long wallDeadline;
     private volatile long measurementStarted;
     private String startedAt = BenchmarkReport.nowUtc();
@@ -85,6 +85,11 @@ public final class SpikeTest {
         this.tickNanos = new long[seconds * 20];
         this.cpuBefore = probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
         this.initialRoof = TickBenchmarkReport.initialRoof(world, baseX, baseZ, size);
+    }
+
+    public static boolean isMeasuring() {
+        final SpikeTest test = active;
+        return test != null && test.measurementStarted != 0L;
     }
 
     public static boolean isRunning() {
@@ -147,7 +152,8 @@ public final class SpikeTest {
             this.measurementStarted = this.tickStart;
             this.startedAt = BenchmarkReport.nowUtc();
             this.cpuBefore = this.probe.engine() == LightProbe.Engine.PULSAR ? LightProbe.pulsarWorkerCpuNanos() : -1;
-            this.wallDeadline = System.nanoTime() + this.tickNanos.length / 20L * 3_000_000_000L;
+            this.wallDeadline = System.nanoTime()
+                    + this.tickNanos.length / 20L * TickBenchmarkReport.WALL_TIME_LIMIT_MULTIPLIER * 1_000_000_000L;
         }
         // Pace edits evenly across the second (accumulator handles any 1..20 rate).
         this.editAcc += this.editsPerSec;
@@ -170,7 +176,8 @@ public final class SpikeTest {
         active = null;
         try {
             final long measurementWall = System.nanoTime() - this.measurementStarted;
-            final long drain = this.probe.drainLight();
+            final long drain =
+                    this.probe.drainLight(new BlockPos(this.baseX + this.size / 2, 254, this.baseZ + this.size / 2));
             final long cpuAfter = this.cpuBefore >= 0 ? LightProbe.pulsarWorkerCpuNanos() : -1;
             final String engine = this.probe.engine().name().toLowerCase(Locale.ROOT);
 
