@@ -24,7 +24,7 @@ public final class LightProbe {
 
     private final Engine engine;
     private final Object pulsarManager; // com.sumirelabs.pulsar.light.WorldLightManager
-    private final Method pulsarHasUpdates;
+    private final BooleanMethodPoller pulsarHasUpdates;
     private final Method pulsarAwaitPendingWork;
     private final Object alfheimEngine; // dev.redstudio.alfheim.lighting.LightingEngine
     private final Method alfheimProcess;
@@ -56,7 +56,8 @@ public final class LightProbe {
             final Method chunkLightReady) {
         this.engine = engine;
         this.pulsarManager = pulsarManager;
-        this.pulsarHasUpdates = pulsarHasUpdates;
+        this.pulsarHasUpdates =
+                pulsarHasUpdates == null ? null : new BooleanMethodPoller(pulsarManager, pulsarHasUpdates);
         this.pulsarAwaitPendingWork = pulsarAwaitPendingWork;
         this.alfheimEngine = alfheimEngine;
         this.alfheimProcess = alfheimProcess;
@@ -286,7 +287,7 @@ public final class LightProbe {
                 // quantised by sleep granularity (matters for the edits test).
                 final long spinUntil = start + 5_000_000L;
                 final long deadline = start + 300_000_000_000L; // 5 min safety
-                while ((Boolean) this.pulsarHasUpdates.invoke(this.pulsarManager)) {
+                while (this.pulsarHasUpdates.read()) {
                     final long now = System.nanoTime();
                     if (now > deadline) {
                         throw new IllegalStateException("Pulsar queues did not drain within 5 minutes");

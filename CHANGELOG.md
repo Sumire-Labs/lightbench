@@ -9,6 +9,16 @@ CurseForge / Modrinth changelog — only when publishing is enabled (no shipped 
 default). The GitHub release notes are auto-generated from commits/PRs by the release workflow
 (`generateReleaseNotes`) and are not sourced from this file.
 
+## [1.1.0-bench8]
+
+### Changed
+
+- Bind Pulsar's completion getter once with a MethodHandle instead of using
+  Method.invoke on every poll. Keep the same pending-work barrier and light
+  validation while avoiding per-poll argument-array allocation.
+- Record the new benchmark version so latency measurements can be separated
+  from earlier adapters with different observer overhead.
+
 ## [1.0.0]
 
 ### Changed
