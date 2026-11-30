@@ -34,8 +34,8 @@ final class BenchmarkComparison {
     private static final DateTimeFormatter AUDIT_FILE_TIME =
             DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS'Z'", Locale.ROOT).withZone(ZoneOffset.UTC);
     private static final String AUDITED_GEN_PROTOCOL = "halo2-score-core-v3";
-    private static final Set<String> KNOWN_ENGINE_MOD_IDS =
-            Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList("pulsar", "alfheim", "starlight")));
+    private static final Set<String> KNOWN_ENGINE_MOD_IDS = Collections.unmodifiableSet(
+            new LinkedHashSet<>(Arrays.asList("pulsar", "alfheim", "starlight", "phosphor-lighting")));
     private static final Set<String> BUILTIN_RUNTIME_MOD_IDS =
             Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList("minecraft", "mcp")));
     private static final List<String> COMMON_STRICT_PATHS = Collections.unmodifiableList(Arrays.asList(
@@ -894,6 +894,8 @@ final class BenchmarkComparison {
                 return "chunk_is_light_populated";
             case "pulsar":
                 return "pulsar_chunk_light_ready";
+            case "hesperus":
+                return "hesperus_light_initialized";
             case "alfheim":
                 return "alfheim_light_initialized";
             case "starlight":
@@ -1285,6 +1287,9 @@ final class BenchmarkComparison {
                     ? "vanilla_inline_then_chunk_ticks"
                     : "vanilla_inline";
             expectedReader = "world_stored_light";
+        } else if ("hesperus".equals(engine)) {
+            expectedBarrier = "hesperus_process_light_updates";
+            expectedReader = "hesperus_cached_light";
         } else if ("alfheim".equals(engine)) {
             expectedBarrier = "alfheim_process_light_updates";
             expectedReader = "alfheim_cached_light";
@@ -1298,7 +1303,7 @@ final class BenchmarkComparison {
             throw invalid(
                     source,
                     "/benchmark/engine",
-                    "updates comparison supports only vanilla, Alfheim, Pulsar, and Starlight completion adapters");
+                    "updates comparison supports only vanilla, Hesperus, Alfheim, Pulsar, and Starlight completion adapters");
         }
         requireStringValue(root, "/benchmark/completion_adapter", expectedBarrier, source);
         requireStringValue(root, "/benchmark/verification_reader", expectedReader, source);
@@ -1654,6 +1659,10 @@ final class BenchmarkComparison {
         return result;
     }
 
+    private static String modIdForEngine(String engine) {
+        return "hesperus".equals(engine) ? "phosphor-lighting" : engine;
+    }
+
     private static void validateDetectedEngine(
             final String engine, final Map<String, JsonObject> mods, final Path source) throws InvalidResultException {
         if ("vanilla".equals(engine)) {
@@ -1667,12 +1676,12 @@ final class BenchmarkComparison {
             }
             return;
         }
-        if (!mods.containsKey(engine)) {
+        if (!mods.containsKey(modIdForEngine(engine))) {
             throw invalid(
                     source, "/benchmark/engine", "detected engine " + engine + " but no active mod has that exact id");
         }
         for (final String engineModId : KNOWN_ENGINE_MOD_IDS) {
-            if (!engine.equals(engineModId) && mods.containsKey(engineModId)) {
+            if (!modIdForEngine(engine).equals(engineModId) && mods.containsKey(engineModId)) {
                 throw invalid(
                         source,
                         "/benchmark/engine",
@@ -1723,8 +1732,8 @@ final class BenchmarkComparison {
             if (reference == null) {
                 continue;
             }
-            final JsonObject expected = reference.mods.get(run.engine);
-            final JsonObject actual = run.mods.get(run.engine);
+            final JsonObject expected = reference.mods.get(modIdForEngine(run.engine));
+            final JsonObject actual = run.mods.get(modIdForEngine(run.engine));
             if (!expected.equals(actual)) {
                 mismatches.add(reference.label() + " vs " + run.label() + ": engine mod /mods/" + run.engine
                         + " differs between repeated runs (version, source metadata, or hash)");

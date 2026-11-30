@@ -96,6 +96,10 @@ public final class BenchmarkCompare {
                     if (!isJson(normalized)) {
                         throw new IllegalArgumentException("result file must end in .json: " + normalized);
                     }
+                    if (isUpstreamSummary(normalized)) {
+                        throw new IllegalArgumentException(
+                                "upstream phase summaries use a separate protocol; pass audited result files here");
+                    }
                     if (isGenerationAudit(normalized)) {
                         throw new IllegalArgumentException(
                                 "generation audit sidecar is not a main result; pass its paired gen result JSON: "
@@ -106,7 +110,8 @@ public final class BenchmarkCompare {
                     try (Stream<Path> paths = Files.walk(normalized)) {
                         paths.filter(Files::isRegularFile)
                                 .filter(BenchmarkCompare::isJson)
-                                .filter(path -> !isGenerationAudit(path) && !isObserverReport(path))
+                                .filter(path ->
+                                        !isGenerationAudit(path) && !isObserverReport(path) && !isUpstreamSummary(path))
                                 .map(path -> path.toAbsolutePath().normalize())
                                 .forEach(files::add);
                     }
@@ -150,6 +155,10 @@ public final class BenchmarkCompare {
 
     private static boolean isJson(final Path path) {
         return path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".json");
+    }
+
+    private static boolean isUpstreamSummary(final Path path) {
+        return path.getFileName().toString().startsWith("upstream-gen-");
     }
 
     private static boolean isGenerationAudit(final Path path) {

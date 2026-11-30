@@ -19,6 +19,7 @@ public final class LightProbe {
     public enum Engine {
         PULSAR,
         ALFHEIM,
+        HESPERUS,
         STARLIGHT,
         VANILLA
     }
@@ -27,10 +28,11 @@ public final class LightProbe {
     private World vanillaWorld;
     private final Object pulsarManager; // com.sumirelabs.pulsar.light.WorldLightManager
     private final BooleanMethodPoller pulsarHasUpdates;
+    private final Method publishContextualLight;
     private final Method pulsarAwaitPendingWork;
-    private final Object alfheimEngine; // dev.redstudio.alfheim.lighting.LightingEngine
-    private final Method alfheimProcess;
-    private final Method alfheimCachedLight;
+    private final Object deferredEngine; // Alfheim or Phosphor/Hesperus
+    private final Method processDeferredUpdates;
+    private final Method cachedLightReader;
     private final Object starlightWorldLight; // com.github.starlight.world.WorldLight
     private final Method starlightPropagateChanges;
     private final Class<?> starlightLightChunk;
@@ -45,9 +47,9 @@ public final class LightProbe {
             final Object pulsarManager,
             final Method pulsarHasUpdates,
             final Method pulsarAwaitPendingWork,
-            final Object alfheimEngine,
-            final Method alfheimProcess,
-            final Method alfheimCachedLight,
+            final Object deferredEngine,
+            final Method processDeferredUpdates,
+            final Method cachedLightReader,
             final Object starlightWorldLight,
             final Method starlightPropagateChanges,
             final Class<?> starlightLightChunk,
@@ -58,12 +60,21 @@ public final class LightProbe {
             final Method chunkLightReady) {
         this.engine = engine;
         this.pulsarManager = pulsarManager;
+        Method publish = null;
+        if (pulsarManager != null) {
+            try {
+                publish = pulsarManager.getClass().getMethod("publishContextualLight");
+            } catch (NoSuchMethodException olderVersion) {
+                // Older versions do not queue world-thread samples.
+            }
+        }
+        this.publishContextualLight = publish;
         this.pulsarHasUpdates =
                 pulsarHasUpdates == null ? null : new BooleanMethodPoller(pulsarManager, pulsarHasUpdates);
         this.pulsarAwaitPendingWork = pulsarAwaitPendingWork;
-        this.alfheimEngine = alfheimEngine;
-        this.alfheimProcess = alfheimProcess;
-        this.alfheimCachedLight = alfheimCachedLight;
+        this.deferredEngine = deferredEngine;
+        this.processDeferredUpdates = processDeferredUpdates;
+        this.cachedLightReader = cachedLightReader;
         this.starlightWorldLight = starlightWorldLight;
         this.starlightPropagateChanges = starlightPropagateChanges;
         this.starlightLightChunk = starlightLightChunk;
@@ -159,6 +170,35 @@ public final class LightProbe {
         } catch (final Throwable ignored) {
         }
         try {
+            final String api = "me.jellysquid.mods.phosphor.api.";
+            Class<?> provider = Class.forName(api + "ILightingEngineProvider");
+            if (provider.isInstance(world)) {
+                Object engine = provider.getMethod("getLightingEngine").invoke(world);
+                Class<?> data = Class.forName(api + "IChunkLightingData");
+                return new LightProbe(
+                        Engine.HESPERUS,
+                        null,
+                        null,
+                        null,
+                        engine,
+                        Class.forName(api + "ILightingEngine").getMethod("processLightUpdates"),
+                        Class.forName(api + "IChunkLighting")
+                                .getMethod("getCachedLightFor", EnumSkyBlock.class, BlockPos.class),
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        data,
+                        data.getMethod("isLightInitialized"));
+            }
+        } catch (ClassNotFoundException absent) {
+            // Optional engine. Loaded-mod validation catches a missing adapter.
+        } catch (ReflectiveOperationException incompatible) {
+            throw new IllegalStateException("incompatible Phosphor/Hesperus API", incompatible);
+        }
+        try {
             final Class<?> provider = Class.forName("com.github.starlight.world.StarlightWorld");
             if (provider.isInstance(world)) {
                 final Object worldLight =
@@ -217,6 +257,8 @@ public final class LightProbe {
                 return this.pulsarAwaitPendingWork == null
                         ? "pulsar_global_pending_poll"
                         : "pulsar_chunk_future_then_global_pending";
+            case HESPERUS:
+                return "hesperus_process_light_updates";
             case ALFHEIM:
                 return "alfheim_process_light_updates";
             case STARLIGHT:
@@ -230,6 +272,8 @@ public final class LightProbe {
 
     public String rawLightReaderName() {
         switch (this.engine) {
+            case HESPERUS:
+                return "hesperus_cached_light";
             case ALFHEIM:
                 return "alfheim_cached_light";
             case STARLIGHT:
@@ -244,12 +288,12 @@ public final class LightProbe {
             throw new IllegalStateException(
                     "this Pulsar build lacks the per-chunk completion future required by the update benchmark");
         }
-        if (this.engine == Engine.ALFHEIM && this.alfheimCachedLight == null) {
+        if ((this.engine == Engine.ALFHEIM || this.engine == Engine.HESPERUS) && this.cachedLightReader == null) {
             throw new IllegalStateException(
-                    "this Alfheim build lacks the non-flushing light reader required by the update benchmark");
+                    "this deferred engine lacks the non-flushing light reader required by the update benchmark");
         }
-        if (this.engine == Engine.ALFHEIM && this.chunkLightReady == null) {
-            throw new IllegalStateException("this Alfheim build lacks the per-chunk light initialization flag");
+        if ((this.engine == Engine.ALFHEIM || this.engine == Engine.HESPERUS) && this.chunkLightReady == null) {
+            throw new IllegalStateException("this deferred engine lacks the per-chunk light initialization flag");
         }
         if (this.engine == Engine.STARLIGHT
                 && (this.starlightLightChunk == null
@@ -288,6 +332,7 @@ public final class LightProbe {
         final long start = System.nanoTime();
         switch (this.engine) {
             case PULSAR:
+                if (this.publishContextualLight != null) this.publishContextualLight.invoke(this.pulsarManager);
                 if (affectedPosition != null && this.pulsarAwaitPendingWork != null) {
                     this.pulsarAwaitPendingWork.invoke(
                             this.pulsarManager, affectedPosition.getX() >> 4, affectedPosition.getZ() >> 4);
@@ -297,7 +342,12 @@ public final class LightProbe {
                 // quantised by sleep granularity (matters for the edits test).
                 final long spinUntil = start + 5_000_000L;
                 final long deadline = start + 300_000_000_000L; // 5 min safety
-                while (this.pulsarHasUpdates.read()) {
+                while (true) {
+                    if (!this.pulsarHasUpdates.read()) {
+                        if (this.publishContextualLight == null) break;
+                        this.publishContextualLight.invoke(this.pulsarManager);
+                        if (!this.pulsarHasUpdates.read()) break;
+                    }
                     final long now = System.nanoTime();
                     if (now > deadline) {
                         throw new IllegalStateException("Pulsar queues did not drain within 5 minutes");
@@ -309,9 +359,10 @@ public final class LightProbe {
                     }
                 }
                 break;
+            case HESPERUS:
             case ALFHEIM:
                 // Deferred queue, normally flushed on reads: flush it all now.
-                this.alfheimProcess.invoke(this.alfheimEngine);
+                this.processDeferredUpdates.invoke(this.deferredEngine);
                 break;
             case STARLIGHT:
                 // Starlight queues edits until this explicit synchronous propagation call.
@@ -353,11 +404,11 @@ public final class LightProbe {
 
     /** Read light from an already-held chunk, without consulting a world or chunk provider. */
     public int readRawLight(final Chunk chunk, final EnumSkyBlock lightType, final BlockPos position) throws Exception {
-        if (this.engine == Engine.ALFHEIM) {
-            if (this.alfheimCachedLight == null) {
-                throw new IllegalStateException("Alfheim does not expose non-flushing cached-light reads");
+        if ((this.engine == Engine.ALFHEIM || this.engine == Engine.HESPERUS)) {
+            if (this.cachedLightReader == null) {
+                throw new IllegalStateException("the deferred engine does not expose non-flushing cached-light reads");
             }
-            final Number value = (Number) this.alfheimCachedLight.invoke(chunk, lightType, position);
+            final Number value = (Number) this.cachedLightReader.invoke(chunk, lightType, position);
             return value.intValue() & 0xff;
         }
         if (this.engine == Engine.STARLIGHT) {
@@ -369,8 +420,8 @@ public final class LightProbe {
     /** Fast path for an audit that has already confirmed readiness for this retained chunk. */
     int readRawLightFromReadyChunk(final Chunk chunk, final EnumSkyBlock lightType, final BlockPos position)
             throws Exception {
-        if (this.engine == Engine.ALFHEIM) {
-            final Number value = (Number) this.alfheimCachedLight.invoke(chunk, lightType, position);
+        if ((this.engine == Engine.ALFHEIM || this.engine == Engine.HESPERUS)) {
+            final Number value = (Number) this.cachedLightReader.invoke(chunk, lightType, position);
             return value.intValue() & 0xff;
         }
         if (this.engine == Engine.STARLIGHT) {
@@ -389,6 +440,7 @@ public final class LightProbe {
             case VANILLA:
                 return chunk instanceof Chunk && ((Chunk) chunk).isLightPopulated();
             case PULSAR:
+            case HESPERUS:
             case ALFHEIM:
             case STARLIGHT:
                 return this.readinessChunkType != null
@@ -410,6 +462,8 @@ public final class LightProbe {
                 return "chunk_is_light_populated";
             case "pulsar":
                 return "pulsar_chunk_light_ready";
+            case "hesperus":
+                return "hesperus_light_initialized";
             case "alfheim":
                 return "alfheim_light_initialized";
             case "starlight":

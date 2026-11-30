@@ -29,7 +29,8 @@ import net.minecraftforge.fml.common.Loader;
 /**
  * Deterministic generation and lighting benchmarks.
  *
- * <p>{@code /lightbench gen [coreRadius] [regions] [warmupRadius]} defaults
+ * <p>The default command runs the upstream-shaped 1.12 generation protocol.
+ * {@code /lightbench gen [coreRadius] [regions] [warmupRadius]} defaults
  * to a 101x101 warmup core, then measures 36 separate 17x17 cores. A fixed
  * two-chunk support halo is submitted around every core; five chunks are
  * submitted at a time and every batch waits until lighting has fully
@@ -69,7 +70,7 @@ public class CommandLightbench extends CommandBase {
 
     @Override
     public String getUsage(final ICommandSender sender) {
-        return "/lightbench gen [coreRadius] [regions] [warmupRadius]"
+        return "/lightbench upstream [radius] [regions] [warmupRadius] | /lightbench gen [coreRadius] [regions] [warmupRadius]"
                 + " | /lightbench bulk [radius] [warmupRadius]"
                 + " | /lightbench updates [warmupPairs] [measuredPairs]"
                 + " | /lightbench blockupdates [warmupPairs] [measuredPairs]"
@@ -160,7 +161,19 @@ public class CommandLightbench extends CommandBase {
                 return;
             }
 
-            if (args.length == 0 || "gen".equalsIgnoreCase(args[0])) {
+            if (args.length == 0 || "upstream".equalsIgnoreCase(args[0])) {
+                if (args.length > 4) throw new WrongUsageException(getUsage(sender));
+                if (!world.provider.hasSkyLight() || TpsTest.isRunning() || SpikeTest.isRunning())
+                    throw new CommandException("upstream requires a skylit dimension with no active tick benchmark");
+                requireMatchingEngine(probe);
+                int radius = args.length > 1 ? parseInt(args[1], 0, 17) : GEN_REGION_RADIUS;
+                int regions = args.length > 2 ? parseInt(args[2], 1, GEN_REGION_COUNT) : GEN_REGION_COUNT;
+                int warmup = args.length > 3 ? parseInt(args[3], 0, GEN_WARMUP_RADIUS) : GEN_WARMUP_RADIUS;
+                runUpstream(sender, world, probe, radius, regions, warmup);
+                return;
+            }
+
+            if ("gen".equalsIgnoreCase(args[0])) {
                 if (args.length > 4) {
                     throw new WrongUsageException(getUsage(sender));
                 }
@@ -206,6 +219,99 @@ public class CommandLightbench extends CommandBase {
         }
     }
 
+    private void runUpstream(
+            ICommandSender sender, World world, LightProbe probe, int radius, int regionCount, int warmupRadius)
+            throws Exception {
+        List<List<ChunkPos>> warmup = warmupRadius == 0
+                ? Collections.emptyList()
+                : Collections.singletonList(createSquareRegion(GEN_WARMUP_CENTER, GEN_WARMUP_CENTER, warmupRadius));
+        List<List<ChunkPos>> measured = new ArrayList<>(regionCount);
+        for (int region = 0; region < regionCount; region++) {
+            int center = GEN_TEST_CENTER + region * GEN_REGION_STRIDE;
+            measured.add(createUpstreamRegion(center, center, radius));
+        }
+        List<List<ChunkPos>> all = new ArrayList<>(warmup);
+        all.addAll(measured);
+        IChunkProvider provider = world.getChunkProvider();
+        if (!requireFreshFootprint(sender, provider, all).fresh) return;
+        JsonObject result = new JsonObject();
+        result.addProperty("protocol", "upstream-gen-1.12-v1");
+        result.addProperty("lightbench_version", Tags.VERSION);
+        result.addProperty("engine", probe.engine().name());
+        result.addProperty("seed", Long.toString(world.getSeed()));
+        result.addProperty("dimension", world.provider.getDimension());
+        result.addProperty("radius", radius);
+        result.addProperty("regions", regionCount);
+        result.addProperty("warmup_radius", warmupRadius);
+        result.addProperty("batch_size", GEN_BATCH_SIZE);
+        try {
+            if (!warmup.isEmpty()) {
+                result.add(
+                        "warmup",
+                        upstreamPhase(
+                                sender,
+                                provider,
+                                probe,
+                                "warmup",
+                                warmup,
+                                warmup.get(0).size()));
+            }
+            result.add("measurement", upstreamPhase(sender, provider, probe, "measurement", measured, GEN_BATCH_SIZE));
+        } finally {
+            queueUnloadRegions(provider, all);
+        }
+        result.add("environment", BenchmarkReport.environmentToJson(world));
+        result.add("mods", BenchmarkReport.modsToJson());
+        Path directory = world.getSaveHandler().getWorldDirectory().toPath().resolve("lightbench-results");
+        Path output = BenchmarkReport.writeUniqueJson(
+                directory, "upstream-gen-" + System.currentTimeMillis(), BenchmarkReport.serializeJson(result));
+        say(sender, "upstream result saved: " + output);
+    }
+
+    private static JsonObject upstreamPhase(
+            ICommandSender sender,
+            IChunkProvider provider,
+            LightProbe probe,
+            String label,
+            List<List<ChunkPos>> regions,
+            int batchSize)
+            throws Exception {
+        int chunks = 0;
+        long drainNanos = 0;
+        boolean sampleWorkers = probe.engine() == LightProbe.Engine.PULSAR;
+        long cpuBefore = sampleWorkers ? LightProbe.pulsarWorkerCpuNanos() : -1;
+        long start = System.nanoTime();
+        for (List<ChunkPos> region : regions) {
+            for (int first = 0; first < region.size(); first += batchSize) {
+                int end = Math.min(first + batchSize, region.size());
+                for (int index = first; index < end; index++) {
+                    ChunkPos pos = region.get(index);
+                    if (provider.provideChunk(pos.x, pos.z) == null)
+                        throw new IllegalStateException("chunk provider returned null for " + pos);
+                    chunks++;
+                }
+                drainNanos += probe.drainLight();
+            }
+        }
+        long elapsed = System.nanoTime() - start;
+        JsonObject result = new JsonObject();
+        result.addProperty("requested_chunks", chunks);
+        result.addProperty("elapsed_ns", elapsed);
+        result.addProperty("light_barrier_wall_ns", drainNanos);
+        long cpuAfter = sampleWorkers ? LightProbe.pulsarWorkerCpuNanos() : -1;
+        if (cpuBefore >= 0 && cpuAfter >= cpuBefore) result.addProperty("pulsar_worker_cpu_ns", cpuAfter - cpuBefore);
+        say(
+                sender,
+                String.format(
+                        Locale.ROOT,
+                        "upstream %s: %d chunks in %.3f s (light barriers %.3f ms)",
+                        label,
+                        chunks,
+                        elapsed * 1e-9,
+                        drainNanos * 1e-6));
+        return result;
+    }
+
     private void runGenerationBenchmark(
             final ICommandSender sender,
             final World world,
@@ -214,7 +320,7 @@ public class CommandLightbench extends CommandBase {
             final int regionCount,
             final int warmupRadius)
             throws Exception {
-        requireUnambiguousGenerationEngine(probe);
+        requireMatchingEngine(probe);
         final IChunkProvider provider = world.getChunkProvider();
         final List<GenerationAudit.RegionPlan> warmupRegions = new ArrayList<>(warmupRadius > 0 ? 1 : 0);
         if (warmupRadius > 0) {
@@ -294,11 +400,13 @@ public class CommandLightbench extends CommandBase {
                 phases);
     }
 
-    private static void requireUnambiguousGenerationEngine(final LightProbe probe) {
+    static void requireMatchingEngine(final LightProbe probe) {
         final boolean pulsarLoaded = Loader.isModLoaded("pulsar");
         final boolean alfheimLoaded = Loader.isModLoaded("alfheim");
         final boolean starlightLoaded = Loader.isModLoaded("starlight");
-        final int loadedCount = (pulsarLoaded ? 1 : 0) + (alfheimLoaded ? 1 : 0) + (starlightLoaded ? 1 : 0);
+        final boolean hesperusLoaded = Loader.isModLoaded("phosphor-lighting");
+        final int loadedCount =
+                (hesperusLoaded ? 1 : 0) + (pulsarLoaded ? 1 : 0) + (alfheimLoaded ? 1 : 0) + (starlightLoaded ? 1 : 0);
         if (loadedCount > 1) {
             throw new IllegalStateException("multiple supported light engines are loaded; select exactly one");
         }
@@ -306,7 +414,9 @@ public class CommandLightbench extends CommandBase {
                 ? LightProbe.Engine.PULSAR
                 : alfheimLoaded
                         ? LightProbe.Engine.ALFHEIM
-                        : starlightLoaded ? LightProbe.Engine.STARLIGHT : LightProbe.Engine.VANILLA;
+                        : starlightLoaded
+                                ? LightProbe.Engine.STARLIGHT
+                                : hesperusLoaded ? LightProbe.Engine.HESPERUS : LightProbe.Engine.VANILLA;
         if (probe.engine() != expected) {
             throw new IllegalStateException(
                     "loaded light engine does not match the detected completion adapter (expected "
@@ -721,7 +831,20 @@ public class CommandLightbench extends CommandBase {
         return chunks;
     }
 
-    /** Returns the original lightbench's insertion-ordered, centre-out square-ring traversal. */
+    /** Spottedleaf's top, right, bottom, left insertion order, omitting already visited corners. */
+    static List<ChunkPos> createUpstreamRegion(int centerX, int centerZ, int radius) {
+        List<ChunkPos> chunks = new ArrayList<>(squareChunkCount(radius));
+        chunks.add(new ChunkPos(centerX, centerZ));
+        for (int r = 1; r <= radius; r++) {
+            for (int x = -r; x <= r; x++) chunks.add(new ChunkPos(centerX + x, centerZ + r));
+            for (int z = r - 1; z >= -r; z--) chunks.add(new ChunkPos(centerX + r, centerZ + z));
+            for (int x = -r; x < r; x++) chunks.add(new ChunkPos(centerX + x, centerZ - r));
+            for (int z = -r + 1; z < r; z++) chunks.add(new ChunkPos(centerX - r, centerZ + z));
+        }
+        return chunks;
+    }
+
+    /** Historical audited workload; its order is part of the saved comparison protocol. */
     static List<ChunkPos> createSpiralRegion(final int centerX, final int centerZ, final int radius) {
         final List<ChunkPos> chunks = new ArrayList<>(squareChunkCount(radius));
         chunks.add(new ChunkPos(centerX, centerZ));

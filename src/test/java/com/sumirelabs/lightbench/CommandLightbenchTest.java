@@ -18,6 +18,18 @@ import org.junit.jupiter.api.Test;
 class CommandLightbenchTest {
 
     @Test
+    void upstreamVisitsEachRingInOriginalEdgeInsertionOrder() {
+        java.util.LinkedHashSet<ChunkPos> expected = new java.util.LinkedHashSet<>();
+        for (int r = 0; r <= 8; r++) {
+            for (int x = -r; x <= r; x++) expected.add(new ChunkPos(10000 + x, 10000 + r));
+            for (int z = r; z >= -r; z--) expected.add(new ChunkPos(10000 + r, 10000 + z));
+            for (int x = -r; x <= r; x++) expected.add(new ChunkPos(10000 + x, 10000 - r));
+            for (int z = -r; z <= r; z++) expected.add(new ChunkPos(10000 - r, 10000 + z));
+        }
+        assertEquals(new java.util.ArrayList<>(expected), CommandLightbench.createUpstreamRegion(10000, 10000, 8));
+    }
+
+    @Test
     void generationPlanUsesThirtySixDisjointSeventeenBySeventeenRegions() {
         final List<List<ChunkPos>> regions = CommandLightbench.createGenerationTestRegions();
         final Set<Long> seen = new HashSet<>();
@@ -172,7 +184,7 @@ class CommandLightbenchTest {
     }
 
     @Test
-    void measuredRegionsUseTheOriginalInsertionOrderedRingTraversal() {
+    void auditedRegionsKeepTheirHistoricalRingOrder() {
         final List<ChunkPos> chunks = CommandLightbench.createSpiralRegion(0, 0, 1);
         final int[][] expected = {{0, 0}, {-1, 1}, {0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}};
 

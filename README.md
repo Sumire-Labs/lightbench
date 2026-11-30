@@ -4,16 +4,19 @@ Lightbench is a benchmark harness for comparing light engines under repeatable c
 
 This project ports the methodology of [Spottedleaf's original lightbench](https://github.com/Spottedleaf/lightbench) to Forge 1.12.2. Because 1.12.2 light engines use different execution models, the primary result is end-to-end wall time: a batch is not complete until its chunks have been generated and all associated lighting work has finished.
 
-## Generation benchmark
+## Upstream generation workload (default)
 
-Run either of these commands; they are equivalent:
+Run `/lightbench` or `/lightbench upstream` in a fresh Overworld. To run once at server startup, set `-Dlightbench.gentest=true`. The default is a heavy synchronous benchmark. For a smoke test use `/lightbench upstream 1 2 1` in a separate fresh world.
 
-```text
-/lightbench
-/lightbench gen
-```
+The port follows [the upstream generation loop](https://github.com/Spottedleaf/lightbench/blob/35693014f3181473c7b5d16bb74e39bd47b1dc78/src/main/java/ca/spottedleaf/starlight/common/world/ChunkMapMixin.java). Warmup requests 101×101 chunks row by row around (−10000, −10000). Measurement requests 36 regions of 17×17 chunks, starting at (10000, 10000) and advancing both axes by 40 chunks. Each region uses the original insertion order, in batches of five. The default requests 10,201 warmup and 10,404 measured chunks. The optional arguments are region radius, region count and warmup radius (0 skips warmup).
 
-The default `gen` scored-core plan is:
+Minecraft 1.12.2 supplies chunks synchronously and has no equivalent of the modern FULL-status future or common lighting executor. Warmup drains pending lighting once at the end; measurement drains the detected engine after each batch. On vanilla this relies on inline work; population and sky-gap updates at region boundaries may still need neighbors. Pulsar runs should use the same worker setting across repetitions (set one worker when studying single-worker performance). The primary measurement is elapsed generation time. The JSON also records wall time spent inside the completion barriers; inline lighting during chunk provision is already part of total elapsed time and cannot be isolated by this metric. Hesperus (mod ID `phosphor-lighting`) and Alfheim use their explicit queue drains. When available, Pulsar worker CPU time is a separate supplemental field. The upstream-mode report is a compact phase summary for direct comparison across identical setups; the strict offline comparator consumes the historical audited reports. The upstream-mode report has its own protocol ID and lives under the world's `lightbench-results` directory.
+
+## Audited generation benchmark
+
+Run `/lightbench gen` to use the previous 1.12.2 protocol. Its extra support halo, finalization pass and light hashes remain available for historical comparisons.
+
+The `gen` scored-core plan is:
 
 - Warm up with a radius-50 region: 101×101, or 10,201 chunks.
 - Measure 36 separate radius-8 regions: 36×17×17, or 10,404 chunks.

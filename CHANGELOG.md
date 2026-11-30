@@ -9,6 +9,12 @@ CurseForge / Modrinth changelog — only when publishing is enabled (no shipped 
 default). The GitHub release notes are auto-generated from commits/PRs by the release workflow
 (`generateReleaseNotes`) and are not sourced from this file.
 
+## [1.2.0-dev]
+
+- Run the upstream generation workload with `/lightbench`, `/lightbench upstream` or the startup flag `-Dlightbench.gentest=true`. Explicit `gen` retains its historical audited workload.
+- Detect Hesperus, drain its queued updates and validate cached light without flushing it during verification.
+- Publish pending world-thread samples before declaring modern Pulsar lighting idle.
+
 ## [1.1.0-bench8]
 
 ### Changed

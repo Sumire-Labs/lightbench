@@ -19,7 +19,6 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.text.TextComponentString;
 import net.minecraft.world.EnumSkyBlock;
 import net.minecraft.world.World;
-import net.minecraftforge.fml.common.Loader;
 
 /** Controlled, correctness-checked block-update benchmark used for publishable results. */
 final class UpdateBenchmark {
@@ -65,7 +64,7 @@ final class UpdateBenchmark {
         if (warmupPairs < 0 || warmupPairs > 100000 || measuredPairs < 1 || measuredPairs > 100000) {
             throw new IllegalArgumentException("update pair counts are outside supported bounds");
         }
-        requireUnambiguousEngineDetection(probe);
+        CommandLightbench.requireMatchingEngine(probe);
         probe.requireUpdateBenchmarkSupport();
         if (world.isRemote) {
             throw new IllegalStateException("the update benchmark must run on the logical server");
@@ -222,28 +221,6 @@ final class UpdateBenchmark {
         } catch (final Exception e) {
             Lightbench.LOGGER.error("could not write Lightbench update result", e);
             say(sender, "raw result write failed; the completed console measurements remain available in the log");
-        }
-    }
-
-    private static void requireUnambiguousEngineDetection(final LightProbe probe) {
-        final boolean pulsarLoaded = Loader.isModLoaded("pulsar");
-        final boolean alfheimLoaded = Loader.isModLoaded("alfheim");
-        final boolean starlightLoaded = Loader.isModLoaded("starlight");
-        final int loadedEngines = (pulsarLoaded ? 1 : 0) + (alfheimLoaded ? 1 : 0) + (starlightLoaded ? 1 : 0);
-        if (loadedEngines > 1) {
-            throw new IllegalStateException("multiple supported light engines are loaded; select exactly one");
-        }
-        if (pulsarLoaded && probe.engine() != LightProbe.Engine.PULSAR) {
-            throw new IllegalStateException("Pulsar is loaded, but its completion barrier could not be detected");
-        }
-        if (alfheimLoaded && probe.engine() != LightProbe.Engine.ALFHEIM) {
-            throw new IllegalStateException("Alfheim is loaded, but its completion barrier could not be detected");
-        }
-        if (starlightLoaded && probe.engine() != LightProbe.Engine.STARLIGHT) {
-            throw new IllegalStateException("Starlight is loaded, but its completion barrier could not be detected");
-        }
-        if (loadedEngines == 0 && probe.engine() != LightProbe.Engine.VANILLA) {
-            throw new IllegalStateException("a light-engine adapter was detected without its matching loaded mod");
         }
     }
 
