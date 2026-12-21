@@ -29,6 +29,7 @@ public final class LightProbe {
     private final Object pulsarManager; // com.sumirelabs.pulsar.light.WorldLightManager
     private final BooleanMethodPoller pulsarHasUpdates;
     private final Method publishContextualLight;
+    private final Method pulsarReleaseHeldEdits;
     private final Method pulsarAwaitPendingWork;
     private final Object deferredEngine; // Alfheim or Phosphor/Hesperus
     private final Method processDeferredUpdates;
@@ -61,14 +62,21 @@ public final class LightProbe {
         this.engine = engine;
         this.pulsarManager = pulsarManager;
         Method publish = null;
+        Method release = null;
         if (pulsarManager != null) {
             try {
                 publish = pulsarManager.getClass().getMethod("publishContextualLight");
             } catch (NoSuchMethodException olderVersion) {
                 // Older versions do not queue world-thread samples.
             }
+            try {
+                release = pulsarManager.getClass().getMethod("releaseHeldEdits");
+            } catch (NoSuchMethodException olderVersion) {
+                // Before 0.8.0, queued block changes reached the workers without waiting for a tick to end.
+            }
         }
         this.publishContextualLight = publish;
+        this.pulsarReleaseHeldEdits = release;
         this.pulsarHasUpdates =
                 pulsarHasUpdates == null ? null : new BooleanMethodPoller(pulsarManager, pulsarHasUpdates);
         this.pulsarAwaitPendingWork = pulsarAwaitPendingWork;
@@ -332,7 +340,7 @@ public final class LightProbe {
         final long start = System.nanoTime();
         switch (this.engine) {
             case PULSAR:
-                if (this.publishContextualLight != null) this.publishContextualLight.invoke(this.pulsarManager);
+                endPulsarTick();
                 if (affectedPosition != null && this.pulsarAwaitPendingWork != null) {
                     this.pulsarAwaitPendingWork.invoke(
                             this.pulsarManager, affectedPosition.getX() >> 4, affectedPosition.getZ() >> 4);
@@ -345,7 +353,7 @@ public final class LightProbe {
                 while (true) {
                     if (!this.pulsarHasUpdates.read()) {
                         if (this.publishContextualLight == null) break;
-                        this.publishContextualLight.invoke(this.pulsarManager);
+                        endPulsarTick();
                         if (!this.pulsarHasUpdates.read()) break;
                     }
                     final long now = System.nanoTime();
@@ -372,6 +380,15 @@ public final class LightProbe {
                 break;
         }
         return System.nanoTime() - start;
+    }
+
+    /**
+     * Do what Pulsar does when a world tick ends: publish world-thread samples, then hand the block changes
+     * held during the tick to the workers. The command keeps the server thread, so no tick ends while it waits.
+     */
+    private void endPulsarTick() throws Exception {
+        if (this.publishContextualLight != null) this.publishContextualLight.invoke(this.pulsarManager);
+        if (this.pulsarReleaseHeldEdits != null) this.pulsarReleaseHeldEdits.invoke(this.pulsarManager);
     }
 
     /** Use normal public chunk maintenance, never synthetic per-cell relighting. */
